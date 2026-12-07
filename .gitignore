@@ -1,0 +1,47 @@
+# ---- 只发布源码与文档；以下工作目录一律不入库 ----
+_private/
+sources/
+build/
+build-*/
+backup-*/
+backup-readonly-*/
+recovery-staging/
+deploy-*/
+network-diagnostics/
+wsl-netflow/
+hongmo-ipk/
+hongmo-sub/
+cloud/
+cd/
+;/
+原厂公版固件/
+《晶晨线刷刷机工具》*/
+
+# ---- 构建产物 ----
+*.img
+*.bin
+*.ko
+*.o
+*.exe
+
+# ---- 本地凭据与机器身份（绝不可入库）----
+src/rootfs/etc/s1agent.conf
+src/rootfs/etc/cloud-host
+src/rootfs/etc/uplink-mac
+src/rootfs/etc/wifi-mac
+src/rootfs/etc/tunnel_key
+src/rootfs/etc/authorized_keys
+src/rootfs/etc/dropbear_rsa_host_key
+src/rootfs/etc/known_hosts
+token.txt
+S1.env
+*.log
+
+# ---- 原始工作记录不公开（索引见 archive/README.md）----
+archive/records/
+
+# ---- 编辑器 ----
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

@@ -7,7 +7,8 @@
 - 构建与刷写：[`docs/build.md`](docs/build.md)
 - 反向通道协议：[`docs/protocol.md`](docs/protocol.md)
 - 日志通道：[`docs/log-channel.md`](docs/log-channel.md)
-- 踩过的坑：[`docs/pitfalls.md`](docs/pitfalls.md)
+- 踩过的坑（结论版）：[`docs/pitfalls.md`](docs/pitfalls.md)
+- 试错台账（过程版）：[`archive/trial-and-error.md`](archive/trial-and-error.md)
 
 ---
 
@@ -83,10 +84,12 @@ python3 tools/mk-uimage.py "$KSRC/arch/arm/boot/zImage" uImage.img 0x80008000
 # 3. 写卡（FAT32，文件名必须是 uImage_recovery）
 #    Windows: 见 tools/flash.ps1，务必 WriteThrough + Flush(true) 后再弹出
 
-# 4. 配置
-cp src/rootfs/etc/s1agent.conf.example  <rootfs>/etc/s1agent.conf   # 填自己的 MAGIC/TOKEN
-cp src/rootfs/etc/uplink-mac.example    <rootfs>/etc/uplink-mac     # 填要借用的 MAC
-cp src/rootfs/etc/wifi-mac.example      <rootfs>/etc/wifi-mac
+# 4. 配置：模板里故意没有值，自己生成
+cp src/rootfs/etc/s1agent.conf.example <rootfs>/etc/s1agent.conf
+printf 'MAGIC=%s\nTOKEN=%s\nWORKERS=16\n' "$(openssl rand -hex 8)" "$(openssl rand -hex 12)" \
+  >> <rootfs>/etc/s1agent.conf
+cp src/rootfs/etc/uplink-mac.example   <rootfs>/etc/uplink-mac   # 填要借用的 MAC
+cp src/rootfs/etc/wifi-mac.example     <rootfs>/etc/wifi-mac
 
 # 5. 断电状态下插卡、上电。约 40–60 秒后开始回池
 ```
@@ -105,7 +108,7 @@ cp src/rootfs/etc/wifi-mac.example      <rootfs>/etc/wifi-mac
 │   ├── build.md           工具链、编译、写卡、校验
 │   ├── protocol.md        HELLO/T/P 反向通道协议与 443 分流
 │   ├── log-channel.md     S1LOG 日志通道、预算、服务端落盘
-│   └── pitfalls.md        已知坑与死路（含时间基座事故）
+│   └── pitfalls.md        已知坑与死路（结论版）
 ├── src/
 │   ├── rootfs/
 │   │   ├── init           initramfs 的 init（开机编排，460 行 sh）
@@ -123,7 +126,7 @@ cp src/rootfs/etc/wifi-mac.example      <rootfs>/etc/wifi-mac
 │   ├── flash.ps1          写卡 + 校验 + 强制弹出
 │   └── boxsh.ps1          从本机经云端进盒子 shell
 └── archive/
-    └── README.md          工作记录索引（原始记录含内网信息，未公开）
+    └── trial-and-error.md  试错台账：两天里所有走不通的路
 ```
 
 ## 安全说明（重要）
@@ -136,10 +139,10 @@ cp src/rootfs/etc/wifi-mac.example      <rootfs>/etc/wifi-mac
   识别盒子；运维入口只绑 `127.0.0.1`
 
 **因此，在把这份镜像拿去用之前，请自己生成一对 `MAGIC`/`TOKEN`**。
-不要复用任何公开示例里的值 —— 那等于把盒子的反向通道交给别人。
+仓库里的模板刻意留空，不要复用任何教程里的示例值 —— 那等于把盒子的反向通道交给别人。
 
 仓库里**不包含**任何真实凭据、私钥、主机密钥、真实 MAC 与云端地址，
-相关位置全部是 `.example` 占位。
+相关位置全部是空的 `.example` 占位。
 
 另外，`uplink-mac` 机制是"借用一台已通过 Portal 认证的设备的 MAC 来复用它的
 会话"。这在技术上成立，但**是否合规取决于你所处网络的管理规定**，请自行判断。
@@ -165,8 +168,8 @@ MIT，见 `LICENSE`。
 # 附录：工作记录
 
 从"这是台什么机器"到"v34 稳定运行"，两天。下面按时间线摘录整理。
-完整的原始工作记录（14 份，含现场 IP 与调试细节）不随仓库公开，
-索引见 `archive/README.md`。
+所有失败尝试的完整过程记在 [`archive/trial-and-error.md`](archive/trial-and-error.md)，
+那一份比这里有用——里面全是"看起来该成功但就是不成"的路。
 
 ## 2026-12-05 · 摸底
 

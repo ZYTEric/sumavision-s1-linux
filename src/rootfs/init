@@ -1,0 +1,457 @@
+#!/bin/sh
+# S1 Linux initramfs init  (v27 - 无状态 + 守护 + 环形日志)
+# 设计原则: 根文件系统在 RAM, 配置全部来自 initramfs(只读), 不写 NAND 也不写 SD。
+#           每天异常断电 = 每天恢复出厂, 行为完全可预期。
+export PATH=/bin:/sbin:/tmp/bin
+export TZ=CST-8
+
+/bin/busybox --install -s /bin 2>/dev/null
+
+mount -t proc     proc   /proc 2>/dev/null
+mount -t sysfs    sysfs  /sys  2>/dev/null
+mkdir -p /dev /dev/pts /tmp /mnt /var/run /root/.ssh
+mount -t tmpfs tmpfs /dev 2>/dev/null
+# /dev 是 tmpfs, mdev 不一定可靠: 关键节点全部显式创建
+mknod /dev/console c 5 1  2>/dev/null
+mknod /dev/ttyS0   c 4 64 2>/dev/null
+mknod /dev/tty     c 5 0  2>/dev/null
+mknod /dev/ptmx    c 5 2  2>/dev/null
+mknod /dev/null    c 1 3  2>/dev/null
+mknod /dev/zero    c 1 5  2>/dev/null
+mknod /dev/random  c 1 8  2>/dev/null
+mknod /dev/urandom c 1 9  2>/dev/null
+chmod 666 /dev/null /dev/zero /dev/random /dev/urandom /dev/tty /dev/ptmx 2>/dev/null
+mount -t devpts devpts /dev/pts 2>/dev/null
+mount -t tmpfs tmpfs /tmp 2>/dev/null
+[ -x /bin/mdev ] && { echo /sbin/mdev > /proc/sys/kernel/hotplug 2>/dev/null; /bin/mdev -s 2>/dev/null; }
+
+# ---- 日志: RAM 环形缓冲, 掉线后仍可回溯(重启才丢) ----
+# 每行格式: <uptime_ms> <lv> <tag> <msg>   与 s1logd 回传协议一致
+LOG=/tmp/s1.log
+LOG_MAX=65536
+LOG_KEEP=32768
+now_ms() { read U _ < /proc/uptime; echo $(( ${U%.*} * 1000 )); }
+logf() { _lv=$1; _tag=$2; shift 2; printf '%s %s %s %s\n' "$(now_ms)" "$_lv" "$_tag" "$*" >> $LOG 2>/dev/null; }
+log()  { logf I init "$*"; echo "s1-init: $*" > /dev/kmsg 2>/dev/null; }
+logw() { logf W init "$*"; echo "s1-init: WARN: $*" > /dev/kmsg 2>/dev/null; }
+loge() { logf E init "$*"; echo "s1-init: ERR: $*" > /dev/kmsg 2>/dev/null; }
+# 日志裁剪: 超过 64KB 只留最后 32KB
+( while true; do
+    SZ=$(wc -c < $LOG 2>/dev/null); [ -z "$SZ" ] && SZ=0
+    if [ "$SZ" -gt "$LOG_MAX" ]; then
+        tail -c $LOG_KEEP $LOG > /tmp/s1.log.cut 2>/dev/null && mv -f /tmp/s1.log.cut $LOG 2>/dev/null
+    fi
+    sleep 60
+  done ) &
+# 同时打到 HDMI(tty0), 不接串口也能看见状态
+say() { printf '\r%s\n' "$*" > /dev/tty0 2>/dev/null; }
+
+log "==== S1 Linux boot (v27 stateless+wdog) ===="
+log "kernel: $(uname -a)"
+
+# ---- 熵源自检: dropbear 的 KEX 全靠它, 缺了会静默死 ----
+if [ -c /dev/urandom ] && [ -n "$(dd if=/dev/urandom bs=8 count=1 2>/dev/null | od -An -tx1 2>/dev/null | tr -d ' \n')" ]; then
+    log "entropy: /dev/urandom OK"
+else
+    log "entropy: /dev/urandom MISSING or BROKEN"
+    say "!! ENTROPY FAIL: /dev/urandom unusable"
+fi
+
+ip link set lo up 2>/dev/null
+echo S1 > /proc/sys/kernel/hostname 2>/dev/null
+
+# ---- SD 卡: 只读挂载, 提供内核模块和几个大二进制 ----
+if mount -t vfat -o ro /dev/cardblksd1 /mnt 2>/dev/null; then
+    log "SD mounted read-only at /mnt"
+else
+    log "SD mount FAILED - wifi/ap unavailable this boot"
+fi
+
+mkdir -p /tmp/bin
+for b in hostapd iptables; do
+    [ -f /mnt/$b ] && cp -f /mnt/$b /tmp/bin/$b && chmod 755 /tmp/bin/$b
+done
+log "tools staged in RAM: $(ls /tmp/bin 2>/dev/null | tr '\n' ' ')"
+
+# ---- 时间: 板子无电池 RTC, 起不来就靠后面的 NTP ----
+log "clock at boot: $(date)"
+
+# ---- 显示: 点亮 HDMI (OSD 图层需 blank 4->0 才会激活) ----
+if [ -e /sys/class/display/mode ]; then
+    echo "720p" > /sys/class/display/mode 2>/dev/null
+    sleep 1
+    fbset -g 1280 720 1280 1440 32 2>/dev/null
+    echo "0 0 1280 720" > /sys/class/display/axis 2>/dev/null
+    if [ -e /sys/class/graphics/fb0/blank ]; then
+        echo 4 > /sys/class/graphics/fb0/blank 2>/dev/null
+        sleep 1
+        echo 0 > /sys/class/graphics/fb0/blank 2>/dev/null
+    fi
+    log "display: 720p on, osd enabled"
+fi
+
+# ---- 热插拔监视: 显示器后插也能点亮 ----
+HPD=/sys/class/amhdmitx/amhdmitx0/hpd_state
+if [ -e $HPD ]; then
+( hp=""
+  while true; do
+    cur=$(cat $HPD 2>/dev/null)
+    if [ "$cur" = "1" ] && [ "$hp" != "1" ]; then
+        echo "720p" > /sys/class/display/mode 2>/dev/null
+        sleep 1
+        fbset -g 1280 720 1280 1440 32 2>/dev/null
+        echo "0 0 1280 720" > /sys/class/display/axis 2>/dev/null
+        echo 4 > /sys/class/graphics/fb0/blank 2>/dev/null
+        sleep 1
+        echo 0 > /sys/class/graphics/fb0/blank 2>/dev/null
+        printf '\033[2J\033[H' > /dev/tty0 2>/dev/null
+        log "hdmi hotplug: display re-enabled"
+        hp=1
+    elif [ "$cur" != "1" ]; then
+        [ "$hp" != "0" ] && log "hdmi hotplug: sink removed"
+        hp=0
+    fi
+    sleep 5
+  done ) &
+fi
+
+# ---- SSH: 公钥登录, 主机密钥优先用镜像内固定值 ----
+if [ -x /bin/dropbear ]; then
+    KEY=/etc/dropbear_rsa_host_key
+    if [ ! -f "$KEY" ]; then
+        KEY=/tmp/dropbear_rsa_host_key
+        [ -f "$KEY" ] || /bin/dropbearkey -t rsa -s 2048 -f "$KEY" >/dev/null 2>&1
+        log "dropbear: host key GENERATED (RAM only, changes every boot)"
+    fi
+    chmod 600 "$KEY" 2>/dev/null
+    if [ -f /etc/authorized_keys ]; then
+        cp -f /etc/authorized_keys /root/.ssh/authorized_keys
+        chmod 700 /root/.ssh; chmod 600 /root/.ssh/authorized_keys
+    fi
+    if [ -s /root/.ssh/authorized_keys ]; then
+        /bin/dropbear -p 22 -r "$KEY" -P /var/run/dropbear.pid 2>/dev/null
+        log "dropbear on 22: public-key only"
+    else
+        /bin/dropbear -p 22 -B -r "$KEY" -P /var/run/dropbear.pid 2>/dev/null
+        log "dropbear on 22: NO authorized_keys, blank password allowed (insecure)"
+    fi
+fi
+
+# ---- 反向隧道: 私钥/指纹在镜像内, 不依赖 NAND ----
+start_tunnel() {
+    if [ -x /bin/tunnel.sh ] && [ -f /etc/tunnel_key ]; then
+        ( /bin/tunnel.sh > /tmp/tunnel.log 2>&1 & )
+        log "tunnel: started (-> cloud 443, reverse 19080)"
+        say "tunnel: dialing cloud 443 ..."
+    fi
+}
+
+exec 0</dev/console 1>/dev/console 2>&1
+echo
+echo "=============================================="
+echo " S1 Linux up (stateless, RAM rootfs)"
+echo " $(uname -sr)"
+echo "=============================================="
+
+IFACE=eth0
+
+# ---- WiFi 热点先行: 本机可达性优先于上行, 与校园网无关 ----
+if [ -f /mnt/8188eu.ko ] && [ -x /tmp/bin/hostapd ]; then
+    mkdir -p /lib/modules/$(uname -r)
+    insmod /mnt/cfg80211.ko 2>/dev/null
+    insmod /mnt/mac80211.ko 2>/dev/null
+    MAC=""
+    [ -f /etc/wifi-mac ] && MAC=$(cat /etc/wifi-mac | tr -d ' \r\n')
+    WMACS=$(tr -d ' \r' < /etc/uplink-mac 2>/dev/null | tr '\n' ' ')
+    for W in $WMACS; do
+        [ "$MAC" = "$W" ] && MAC=$(echo "$MAC" | sed "s/3D$/3E/")
+    done
+    if [ -n "$MAC" ] && [ "$MAC" != "none" ]; then
+        insmod /mnt/8188eu.ko rtw_initmac=$MAC 2>/dev/null
+        log "8188eu loaded, spoofed mac $MAC"
+    else
+        insmod /mnt/8188eu.ko 2>/dev/null
+        log "8188eu loaded, factory mac"
+    fi
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+        [ -e /sys/class/net/wlan0 ] && break
+        sleep 1
+    done
+    if [ -e /sys/class/net/wlan0 ]; then
+        ifconfig wlan0 up 2>/dev/null
+        ifconfig wlan0 192.168.4.1 netmask 255.255.255.0 2>/dev/null
+        ( exec /tmp/bin/hostapd /etc/hostapd.conf >> /tmp/hapd.log 2>&1 ) & echo $! > /tmp/hostapd.pid
+        sleep 4
+        [ -f /tmp/udhcpd.leases ] || touch /tmp/udhcpd.leases
+        ( exec udhcpd -f /etc/udhcpd.conf >> /tmp/udhcpd.log 2>&1 ) & echo $! > /tmp/udhcpd.pid
+        log "wifi AP up: $(ifconfig wlan0 | head -1 | tr -s ' ')"
+        say "wifi AP ready: 192.168.4.1 (SSID S1-Linux)"
+    else
+        log "wlan0 never appeared, wifi AP skipped"
+    fi
+else
+    log "wifi assets missing on SD, AP skipped"
+fi
+
+# ---- 反向通道 agent: 主动连云端 443, 不依赖 SSH 传输层 ----
+# agent 内置在 initramfs (/bin/s1agent)；SD 上的 /s1agent 只作现场覆盖。
+# MAGIC / TOKEN / WORKERS 来自 /etc/s1agent.conf (600)，换 token 必须重编镜像。
+for b in s1shell s1logd; do
+    [ -f /bin/$b ] && cp -f /bin/$b /tmp/bin/$b && chmod 755 /tmp/bin/$b
+done
+AGENT_SRC=""
+if [ -f /bin/s1agent ]; then
+    AGENT_SRC=/bin/s1agent
+elif [ -f /mnt/s1agent ]; then
+    AGENT_SRC=/mnt/s1agent
+fi
+if [ -n "$AGENT_SRC" ]; then
+    cp -f "$AGENT_SRC" /tmp/bin/s1agent 2>/dev/null
+    chmod 755 /tmp/bin/s1agent 2>/dev/null
+    # 不用 setsid: 它可能 fork, 会让 /tmp/agent.pid 记错进程
+    ( exec /tmp/bin/s1agent >> /tmp/agent.log 2>&1 < /dev/null ) & echo $! > /tmp/agent.pid
+    log "agent: started from $AGENT_SRC (Hello handshake, token from /etc/s1agent.conf)"
+    say "agent: dialing cloud ..."
+else
+    log "agent: s1agent missing, skipped"
+fi
+
+# agent 是否还在跑 / 是否至少有一条连接在待命（worker 会在 /tmp/agent.d 留标记）
+# 存活判断统一走 PID 文件，不依赖 pgrep -f 或 ps 的字段格式
+pid_alive() { [ -f "$1" ] && [ -d "/proc/$(cat "$1" 2>/dev/null)" ]; }
+agent_alive() { [ -f /tmp/agent.pid ] && [ -d "/proc/$(cat /tmp/agent.pid 2>/dev/null)" ]; }
+
+# ---- 日志回传 (S1LOG): 走 443 独立连接, 不进 agent 池, 不占 worker ----
+# 只读 /tmp/s1.log, 环形缓冲由上面的 logf 维护; 服务端按 bootid/seq 去重,
+# 所以本进程被看护重启时必须靠 /tmp/s1logd.state 续上 bootid/seq/offset
+echo 0 > /tmp/agent.down 2>/dev/null
+echo 0 > /tmp/agent.restarts 2>/dev/null
+if [ -x /tmp/bin/s1logd ]; then
+    ( exec /tmp/bin/s1logd >> /tmp/s1logd.log 2>&1 < /dev/null ) & echo $! > /tmp/s1logd.pid
+    log "s1logd: started (log uplink -> cloud 443, S1LOG v1)"
+else
+    logw "s1logd: missing, log uplink disabled"
+fi
+agent_up()    { agent_alive && [ -n "$(ls /tmp/agent.d 2>/dev/null)" ]; }
+
+# ---- 旧 SSH 隧道: 客户端在 KEX 阶段卡死, 暂不启用 ----
+# start_tunnel
+
+# ---- 运维通道: 2325 只给云端(loopback), 2326 是限时自救阀 ----
+# 2325: 绑 127.0.0.1，专供云端 19080 -> 盒子 127.0.0.1:2325，AP/校园网侧都连不上
+# 2326: 绑 wlan0，只在 120 秒内 agent 未建连时开，隧道起来即关，最长 30 分钟
+if [ -x /tmp/bin/iptables ]; then
+    for IF in eth0 wlan0; do
+        /tmp/bin/iptables -A INPUT -i $IF -p tcp --dport 2325 -j DROP 2>/dev/null
+    done
+    /tmp/bin/iptables -A INPUT -i eth0 -p tcp --dport 2326 -j DROP 2>/dev/null
+fi
+if [ -x /tmp/bin/s1shell ]; then
+    ( exec /tmp/bin/s1shell 127.0.0.1 2325 >> /tmp/shell.log 2>&1 ) & echo $! > /tmp/shell.pid
+    log "ops shell: 2325 bound 127.0.0.1 (cloud 19080 -> 2325)"
+else
+    ( exec nc -l -l -p 2325 -e /bin/sh >> /tmp/shell.log 2>&1 ) & echo $! > /tmp/shell.pid
+    log "ops shell: 2325 via nc fallback (all interfaces, s1shell missing)"
+fi
+
+# ---- 有线上行: 后台重试, 不阻塞热点与隧道 ----
+( [ -f /etc/udhcpc.script ] && chmod +x /etc/udhcpc.script 2>/dev/null
+  for i in 1 2 3; do [ -e /sys/class/net/$IFACE ] && break; sleep 1; done
+  MACS=$(tr -d ' \r' < /etc/uplink-mac 2>/dev/null | grep -v '^$' | grep -v '^#' | tr '\n' ' ')
+  [ -z "$MACS" ] && MACS="none"
+  log "uplink mac candidates: $MACS"
+  IP=""; ROUND=0
+  while [ $ROUND -lt 12 ]; do
+      ROUND=$((ROUND+1))
+      for M in $MACS; do
+          ifconfig $IFACE down 2>/dev/null
+          [ "$M" != "none" ] && ifconfig $IFACE hw ether $M 2>/dev/null && log "eth0 mac -> $M"
+          ifconfig $IFACE up 2>/dev/null
+          sleep 2
+          for t in 1 2 3 4 5; do
+              udhcpc -i $IFACE -q -n -t 4 -T 3 -s /etc/udhcpc.script >/dev/null 2>&1
+              IP=$(ip -4 addr show $IFACE 2>/dev/null | grep -o 'inet [0-9.]*' | head -1 | cut -d' ' -f2)
+              [ -z "$IP" ] && IP=$(ifconfig $IFACE 2>/dev/null | grep -o 'inet addr:[0-9.]*' | cut -d: -f2)
+              [ -n "$IP" ] && break
+              sleep 2
+          done
+          if [ -z "$IP" ]; then log "no dhcp with mac=$M"; continue; fi
+          log "dhcp ok mac=$M ip=$IP, testing uplink..."
+          OK=""
+          # 云端地址：与编译 s1agent 时的 -DCLOUD_HOST 保持一致，可从 /etc/cloud-host 覆盖
+          CH=$(cat /etc/cloud-host 2>/dev/null)
+          [ -n "$CH" ] && nc -w 3 "$CH" 443 </dev/null >/dev/null 2>&1 && OK=1
+          [ -z "$OK" ] && ping -c 2 -W 3 223.5.5.5 >/dev/null 2>&1 && OK=1
+          if [ -n "$OK" ]; then
+              log "UPLINK OK (mac=$M ip=$IP)"
+              say "UPLINK OK  mac=$M  ip=$IP"
+              if [ -x /tmp/bin/iptables ]; then
+                  echo 1 > /proc/sys/net/ipv4/ip_forward 2>/dev/null
+                  /tmp/bin/iptables -t nat -A POSTROUTING -o $IFACE -j MASQUERADE 2>/dev/null
+                  /tmp/bin/iptables -A FORWARD -i wlan0 -o $IFACE -j ACCEPT 2>/dev/null
+                  /tmp/bin/iptables -A FORWARD -i $IFACE -o wlan0 -j ACCEPT 2>/dev/null
+                  log "NAT enabled: wlan0 -> $IFACE"
+              fi
+              ROUND=99
+              break
+          fi
+          log "ip=$IP but no internet with mac=$M"
+          IP=""
+      done
+      [ "$ROUND" = "99" ] && break
+      log "uplink retry round $ROUND done, sleep 20s"
+      sleep 20
+  done
+  [ -z "$IP" ] && log "eth0 ip=none after all retries"
+) &
+
+# ---- 守护 A: agent 进程看护 ----
+# agent 进程没了 -> 立刻重启; 进程在但没有待命 -> 连续 3 次(90 秒)才重启; 重启满 3 次 -> 重拨 DHCP
+( FAILS=0; RESTARTS=0; DOWN=0
+  while true; do
+    sleep 30
+    if agent_up; then
+        [ "$FAILS" != "0" ] && log "wdog: agent recovered ($(ls /tmp/agent.d | wc -l) standing by)"
+        FAILS=0
+        DOWN=0
+        echo 0 > /tmp/agent.down 2>/dev/null
+        continue
+    fi
+    DOWN=$((DOWN+30))
+    echo $DOWN > /tmp/agent.down 2>/dev/null
+    if agent_alive; then
+        FAILS=$((FAILS+1))
+        logw "wdog: agent alive but 0 standing by (${FAILS}/3)"
+        [ "$FAILS" -lt 3 ] && continue
+    else
+        loge "wdog: agent process GONE, immediate restart"
+        FAILS=3
+    fi
+    FAILS=0
+    RESTARTS=$((RESTARTS+1))
+    echo $RESTARTS > /tmp/agent.restarts 2>/dev/null
+    loge "wdog: restart #${RESTARTS}"
+    rm -rf /tmp/agent.d 2>/dev/null
+    sleep 2
+    if [ -x /tmp/bin/s1agent ]; then
+        ( exec /tmp/bin/s1agent >> /tmp/agent.log 2>&1 < /dev/null ) & echo $! > /tmp/agent.pid
+    fi
+    if [ "$RESTARTS" -ge 3 ]; then
+        RESTARTS=0
+        logw "wdog: 3 restarts failed, re-acquire DHCP on eth0"
+        udhcpc -i eth0 -q -n -t 4 -T 3 -s /etc/udhcpc.script >/dev/null 2>&1
+        if ifconfig eth0 2>/dev/null | grep -q 'inet addr'; then
+            log "wdog: eth0 got ip after redial"
+        else
+            loge "wdog: eth0 STILL no ip after redial"
+        fi
+    fi
+  done ) &
+
+# ---- 守护 B: 自救阀 2326 (任意时刻可开, 不再只看开机 120 秒) ----
+# agent 掉线累计 >=180 秒 -> 在 wlan0 开 2326; 隧道恢复立即关; 单次最长 30 分钟, 到期后可再开
+( DOWN=0
+  while true; do
+    sleep 10
+    if agent_up; then
+        if [ -f /tmp/valve.pid ]; then
+            VP=$(cat /tmp/valve.pid 2>/dev/null)
+            [ -n "$VP" ] && kill "$VP" 2>/dev/null
+            sleep 1
+            [ -d "/proc/$VP" ] && kill -9 "$VP" 2>/dev/null
+            rm -f /tmp/valve.pid
+            log "wdog: tunnel back -> rescue valve 2326 closed"
+        fi
+        DOWN=0
+        continue
+    fi
+    DOWN=$((DOWN+10))
+    if [ "$DOWN" -ge 180 ] && [ ! -f /tmp/valve.pid ]; then
+        logw "wdog: agent down ${DOWN}s -> opening rescue valve 192.168.4.1:2326 (30 min)"
+        say "RESCUE SHELL: 192.168.4.1:2326"
+        if [ -x /tmp/bin/s1shell ]; then
+            ( exec /tmp/bin/s1shell 192.168.4.1 2326 >> /tmp/shell.log 2>&1 ) & echo $! > /tmp/valve.pid
+        else
+            ( exec nc -l -l -p 2326 -e /bin/sh >> /tmp/shell.log 2>&1 ) & echo $! > /tmp/valve.pid
+        fi
+        ( sleep 1800
+          VP=$(cat /tmp/valve.pid 2>/dev/null)
+          [ -n "$VP" ] && kill "$VP" 2>/dev/null
+          rm -f /tmp/valve.pid
+          log "wdog: rescue valve 2326 timed out (30 min)" ) &
+    fi
+  done ) &
+
+# ---- 守护 C: 热点与运维壳看护 (8188eu 会"广播但拒绝服务") ----
+( WIP=0
+  while true; do
+    sleep 60
+    # hostapd
+    if ! pid_alive /tmp/hostapd.pid; then
+        loge "ap: hostapd gone, restarting"
+        ( exec /tmp/bin/hostapd /etc/hostapd.conf >> /tmp/hapd.log 2>&1 ) & echo $! > /tmp/hostapd.pid
+        sleep 4
+        WIP=0
+    fi
+    # wlan0 地址丢失 = 驱动进了坏状态
+    if ifconfig wlan0 2>/dev/null | grep -q '192.168.4.1'; then
+        WIP=0
+    else
+        WIP=$((WIP+1))
+        logw "ap: wlan0 lost 192.168.4.1 (${WIP}/3)"
+        ifconfig wlan0 192.168.4.1 netmask 255.255.255.0 2>/dev/null
+        if [ "$WIP" -ge 3 ]; then
+            loge "ap: reloading hostapd after 3 failed re-adds"
+            HP=$(cat /tmp/hostapd.pid 2>/dev/null); [ -n "$HP" ] && kill -9 "$HP" 2>/dev/null
+            sleep 2
+            ifconfig wlan0 down 2>/dev/null; sleep 1; ifconfig wlan0 up 2>/dev/null
+            ifconfig wlan0 192.168.4.1 netmask 255.255.255.0 2>/dev/null
+            ( exec /tmp/bin/hostapd /etc/hostapd.conf >> /tmp/hapd.log 2>&1 ) & echo $! > /tmp/hostapd.pid
+            sleep 4
+            WIP=0
+        fi
+    fi
+    # udhcpd
+    if ! pid_alive /tmp/udhcpd.pid; then
+        logw "ap: udhcpd gone, restarting"
+        [ -f /tmp/udhcpd.leases ] || touch /tmp/udhcpd.leases
+        ( exec udhcpd -f /etc/udhcpd.conf >> /tmp/udhcpd.log 2>&1 ) & echo $! > /tmp/udhcpd.pid
+    fi
+    # 运维壳 2325
+    if ! pid_alive /tmp/shell.pid; then
+        logw "ops: 2325 shell gone, restarting"
+        if [ -x /tmp/bin/s1shell ]; then
+            ( exec /tmp/bin/s1shell 127.0.0.1 2325 >> /tmp/shell.log 2>&1 ) & echo $! > /tmp/shell.pid
+        fi
+    fi
+    # 日志回传 s1logd（进程级看护；自身负责断线重连）
+    if ! pid_alive /tmp/s1logd.pid; then
+        if [ -x /tmp/bin/s1logd ]; then
+            logw "logd: process gone, restarting"
+            ( exec /tmp/bin/s1logd >> /tmp/s1logd.log 2>&1 < /dev/null ) & echo $! > /tmp/s1logd.pid
+        fi
+    fi
+  done ) &
+
+# ---- 对时: 联网后重试, 直到年份正常 ----
+( n=0
+  while [ $n -lt 288 ]; do
+    YEAR=$(date +%Y)
+    [ "$YEAR" -ge 2025 ] && break
+    ntpd -q -n -p ntp.aliyun.com -p 203.107.6.88 -p cn.pool.ntp.org >/dev/null 2>&1
+    sleep 300
+    n=$((n+1))
+  done
+  log "time now: $(date)" ) &
+
+syslogd -O /tmp/messages 2>/dev/null
+klogd 2>/dev/null
+
+log "boot complete, handing console to shell"
+
+while true; do
+    /bin/sh -i
+    log "shell exited, respawning"
+    sleep 1
+done
+

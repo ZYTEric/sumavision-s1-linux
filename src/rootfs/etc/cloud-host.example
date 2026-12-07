@@ -1,0 +1,3 @@
+# 云端 relay 的地址。init 用它做"上行是否真的通"的探测（nc <host> 443）。
+# 编译 s1agent 时的 -DCLOUD_HOST 应与这里一致；改这里只影响探测，不影响 agent。
+relay.example.com

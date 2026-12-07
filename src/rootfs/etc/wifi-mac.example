@@ -1,0 +1,6 @@
+# 板载 8188EU 无线模块的 MAC（AP 侧，即热点 BSSID）。
+#
+# 8188EU 的 `ifconfig wlan0 hw ether` 会被驱动静默忽略，只能在 insmod 时
+# 通过 `rtw_initmac=` 传入，所以这个值必须写死在模块参数里。
+# 建议与 uplink-mac 只差最后一位（同一台"身份"的两个网口）。
+00:11:22:33:44:56

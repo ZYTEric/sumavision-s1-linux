@@ -1,0 +1,4 @@
+# 上行 DNS（eth0 侧的解析器）。校园网一般是两个内网 DNS，家用宽带就是网关本身。
+# init 会用 udhcpc 拿到的 dns 覆盖这里，本文件只是兜底。
+nameserver 192.168.4.1
+options timeout:1 attempts:2

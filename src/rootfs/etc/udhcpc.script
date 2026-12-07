@@ -1,0 +1,17 @@
+#!/bin/sh
+case "$1" in
+  deconfig)
+    /bin/busybox ifconfig "$interface" 0.0.0.0
+    ;;
+  bound|renew)
+    /bin/busybox ifconfig "$interface" "$ip" netmask "$subnet" up
+    /bin/busybox route del default 2>/dev/null
+    for gw in $router; do
+      /bin/busybox route add default gw "$gw" "$interface"
+      break
+    done
+    : > /etc/resolv.conf
+    for ns in $dns; do echo "nameserver $ns" >> /etc/resolv.conf; done
+    ;;
+esac
+exit 0

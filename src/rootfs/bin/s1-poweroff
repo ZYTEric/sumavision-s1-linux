@@ -1,0 +1,11 @@
+#!/bin/sh
+PATH=/bin:/sbin:/data/bin
+echo "s1-poweroff: 同步并准备关机..."
+sync
+sync
+if mount | grep -q " /mnt "; then
+    umount /mnt 2>/dev/null && echo "  SD 卡已卸载"
+fi
+sync
+echo "s1-poweroff: 立即断电"
+poweroff -f

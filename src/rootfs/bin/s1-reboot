@@ -1,0 +1,14 @@
+#!/bin/sh
+PATH=/bin:/sbin:/data/bin
+echo "s1-reboot: 同步并准备重启..."
+sync
+sync
+if mount | grep -q " /mnt "; then
+    umount /mnt 2>/dev/null && echo "  SD 卡已卸载"
+fi
+if mount | grep -q " /data "; then
+    echo "  /data 已同步 (yaffs, 无需卸载)"
+fi
+sync
+echo "s1-reboot: 立即重启"
+reboot -f

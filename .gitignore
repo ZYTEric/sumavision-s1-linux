@@ -2,6 +2,10 @@
 _private/
 sources/
 build/
+backups/
+vendor/
+legacy/
+# 以下为 2026-12-08 分层前的旧目录名，保留以防历史副本回流
 build-*/
 backup-*/
 backup-readonly-*/

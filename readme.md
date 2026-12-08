@@ -141,8 +141,16 @@ cp src/rootfs/etc/campus.conf.example   <rootfs>/etc/campus.conf    # 填校园�
     └── trial-and-error.md  试错台账：两晚里所有走不通的路
 ```
 
-工作目录（`build-*/`、`backup-*/`、`sources/`、`_private/` 等）一律不入库，
-`.gitignore` 里逐条列了。
+工作目录一律不入库，`.gitignore` 里逐条列了。本地按用途分层：
+
+```
+build/          今日在编的构建工作区（build/2026-12-06 是 v41 那一版，含 rootfs-v5 与镜像）
+backups/        镜像/只读分区/原卡文件的备份，回滚用
+vendor/         厂商件：晶晨线刷工具、原厂公版固件、第三方 ipk（只读，不要改）
+legacy/         旧构建、早前实验目录、一次性排障脚本（probe 用的路由脚本等）
+sources/        内核源码树（Amlogic GPL 释放，数百 MB）
+_private/       凭据、私有复盘记录、串口日志（永不外发）
+```
 
 ## 安全说明（重要）
 

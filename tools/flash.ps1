@@ -1,4 +1,4 @@
-# 把 uImage 写成 SD 卡上的 uImage_recovery，写完强制落盘再弹出。
+# 把 uImage 写成 SD 卡上的 \uImage_recovery，写完强制落盘再弹出。
 #   用法: .\flash.ps1 -Image .\uImage.img -Drive F:
 #
 # 为什么这么啰嗦：FAT32 + 读卡器 + 直接拔，三者叠加时操作系统缓存没刷完就弹出，
@@ -15,9 +15,11 @@ $dst = Join-Path ($Drive.TrimEnd('\') + '\') 'uImage_recovery'
 if (-not (Test-Path $Image)) { throw "找不到镜像: $Image" }
 
 # ---- 1. WriteThrough 写入 ----
+# 注意：不要用 [IO.File]::Open 的 6 参重载，pwsh 7 下会报
+# "Cannot find an overload ... argument count: 6"，改用 FileStream 构造。
 $bytes = [IO.File]::ReadAllBytes($Image)
-$fs = [IO.File]::Open($dst, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::None,
-                     8KB, [IO.FileOptions]::WriteThrough)
+$fs = New-Object System.IO.FileStream($dst, [IO.FileMode]::Create, [IO.FileAccess]::Write,
+        [IO.FileShare]::None, 8192, [IO.FileOptions]::WriteThrough)
 try   { $fs.Write($bytes, 0, $bytes.Length); $fs.Flush($true) }
 finally { $fs.Dispose() }
 
@@ -44,7 +46,11 @@ public static class Vol {
 '@
 if (-not ('Vol' -as [type])) { Add-Type -TypeDefinition $sig }
 
-$h = [Vol]::CreateFile('\\.\' + $Drive.TrimEnd(':'), [uint32]3221225472, 3, [IntPtr]::Zero, 3, 0, [IntPtr]::Zero)
+# 卷设备路径必须带冒号：\\.\F: 才是卷；\\.\F 会 GetLastError=2（找不到文件）。
+# 这里兼容 -Drive 写成 "F" 或 "F:" 两种。
+$dl   = $Drive.TrimEnd('\')
+if ($dl -notmatch ':$') { $dl = $dl + ':' }
+$h = [Vol]::CreateFile('\\.\' + $dl, [uint32]3221225472, 3, [IntPtr]::Zero, 3, 0, [IntPtr]::Zero)
 if ($h -eq [IntPtr](-1)) { throw "打开卷失败: $Drive" }
 $ret = 0
 # FSCTL_LOCK_VOLUME / FSCTL_DISMOUNT_VOLUME / IOCTL_STORAGE_EJECT_MEDIA

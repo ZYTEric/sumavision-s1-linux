@@ -1,0 +1,120 @@
+// srun 真实登录实验：完整流程 get_challenge -> srun_portal，可切换 info.password 的两种写法
+// 用法: node srun-login.js <ip> <raw|md5> [logout]
+const http = require('http');
+const fs = require('fs');
+const crypto = require('crypto');
+
+const HOST = '10.11.13.8';
+const AC = 2;
+
+function get(path) {
+  return new Promise((res, rej) => {
+    const req = http.request({ host: HOST, port: 80, path, method: 'GET', agent: false }, (r) => {
+      let d = '';
+      r.setEncoding('utf8');
+      r.on('data', (c) => (d += c));
+      r.on('end', () => res(d));
+    });
+    req.setTimeout(8000, () => { req.destroy(new Error('timeout')); });
+    req.on('error', rej);
+    req.end();
+  });
+}
+
+const B64_ALPHA = "LVoJPiCN2R8G90yg+hmFHuacZ1OWMnrsSTXkYpUq/3dlbfKwv6xztjI7DeBE45QA";
+const B64_STD = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+function s(str, appendLen) {
+  const words = Math.ceil(str.length / 4);
+  const v = new Array(words).fill(0);
+  for (let i = 0; i < str.length; i++) v[i >> 2] |= (str.charCodeAt(i) & 0xff) << (8 * (i & 3));
+  if (appendLen) v[words] = str.length;
+  return v;
+}
+function xxtea(str, key) {
+  if (str === '') return [];
+  const v = s(str, true);
+  const k = s(key, false);
+  while (k.length < 4) k.push(0);
+  const n = v.length - 1;
+  let z = v[n], y = v[0], sum = 0;
+  const delta = 0x9E3779B9 | 0;
+  let q = 6 + 52 / (n + 1);
+  while (q-- > 0) {
+    sum = (sum + delta) | 0;
+    const e = (sum >>> 2) & 3;
+    let p;
+    for (p = 0; p < n; p++) {
+      y = v[p + 1];
+      v[p] = (v[p] + (((z >>> 5 ^ y << 2) + ((y >>> 3 ^ z << 4) ^ (sum ^ y)) + (k[(p & 3) ^ e] ^ z)) | 0)) | 0;
+      z = v[p];
+    }
+    y = v[0];
+    v[n] = (v[n] + (((z >>> 5 ^ y << 2) + ((y >>> 3 ^ z << 4) ^ (sum ^ y)) + (k[(n & 3) ^ e] ^ z)) | 0)) | 0;
+    z = v[n];
+  }
+  const out = [];
+  for (let i = 0; i < v.length; i++) out.push(v[i] & 0xff, (v[i] >>> 8) & 0xff, (v[i] >>> 16) & 0xff, (v[i] >>> 24) & 0xff);
+  return out;
+}
+function b64custom(bytes) {
+  const std = Buffer.from(bytes).toString('base64');
+  let out = '';
+  for (const ch of std) {
+    const idx = B64_STD.indexOf(ch);
+    out += idx >= 0 ? B64_ALPHA[idx] : ch;
+  }
+  return out;
+}
+const md5 = (b) => crypto.createHash('md5').update(b).digest('hex');
+const sha1 = (b) => crypto.createHash('sha1').update(b).digest('hex');
+
+function env(file) {
+  const o = {};
+  for (const line of fs.readFileSync(file, 'utf8').split(/\r?\n/)) {
+    const m = line.match(/^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/);
+    if (m) o[m[1]] = m[2].replace(/^['"]|['"]$/g, '').trim();
+  }
+  return o;
+}
+
+(async () => {
+  const ip = process.argv[2] || '10.40.76.232';
+  const mode = process.argv[3] || 'raw';
+  const e = env('D:/Project/S1/_private/campus.env');
+  const user = e.CAMPUS_USER, pass = e.CAMPUS_PASS;
+  if (!user || !pass) { console.log('campus.env 读取失败'); process.exit(2); }
+
+  if (process.argv[4] === 'logout') {
+    const r = await get(`/cgi-bin/srun_portal?callback=cb&action=logout&username=${user}&ip=${ip}&ac_id=${AC}`);
+    console.log('[logout] ' + r.slice(0, 300));
+    return;
+  }
+
+  const ch = await get(`/cgi-bin/get_challenge?callback=cb&username=${user}&ip=${ip}`);
+  const m = ch.match(/"challenge":"([^"]+)"/);
+  if (!m) { console.log('[challenge FAIL] ' + ch.slice(0, 300)); process.exit(1); }
+  const token = m[1];
+
+  const hmd5 = md5(pass + token);
+  const pwField = mode === 'md5' ? '{MD5}' + hmd5 : pass;
+  const info = `{"username":"${user}","password":"${pwField}","ip":"${ip}","acid":"${AC}","enc_ver":"srun_bx1"}`;
+  const infoParam = '{SRBX1}' + b64custom(xxtea(info, token));
+  const str = token + user + token + hmd5 + token + AC + token + ip + token + 200 + token + 1 + token + infoParam;
+  const chksum = sha1(str);
+
+  const q = [
+    'callback=cb', 'action=login',
+    'username=' + encodeURIComponent(user),
+    'password=' + encodeURIComponent('{MD5}' + hmd5),
+    'ac_id=' + AC, 'ip=' + ip, 'n=200', 'type=1',
+    'os=Windows', 'name=Windows',
+    'double_stack=0',
+    'chksum=' + chksum,
+    'info=' + encodeURIComponent(infoParam),
+  ].join('&');
+  const r = await get('/cgi-bin/srun_portal?' + q);
+  console.log(`[mode=${mode}] ip=${ip} tokenlen=${token.length}`);
+  console.log('[info] ' + info.replace(pass, '***'));
+  console.log('[resp] ' + r.slice(0, 500));
+})().catch((x) => console.log('[ERR] ' + x.message));

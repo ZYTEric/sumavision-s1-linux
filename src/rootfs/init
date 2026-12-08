@@ -35,6 +35,19 @@ logf() { _lv=$1; _tag=$2; shift 2; printf '%s %s %s %s\n' "$(now_ms)" "$_lv" "$_
 log()  { logf I init "$*"; echo "s1-init: $*" > /dev/kmsg 2>/dev/null; }
 logw() { logf W init "$*"; echo "s1-init: WARN: $*" > /dev/kmsg 2>/dev/null; }
 loge() { logf E init "$*"; echo "s1-init: ERR: $*" > /dev/kmsg 2>/dev/null; }
+
+# ---- 关 IPv6 + 降 console 日志级别: 治 fbcon 在软中断里打印导致的内核卡死 ----
+# 症状(串口实测): addrconf_rs_timer(软中断) -> printk -> vt_console_print ->
+#   fbcon 光标 -> osddev_cursor -> mutex_lock(原子上下文) -> "scheduling while atomic"
+#   -> __schedule_bug 再 printk -> 递归, console_sem 被占死 -> 全系统卡住, UART 静默。
+# 这台盒子完全不用 IPv6, 直接关掉; 再把 console_loglevel 定为 6, 让 KERN_INFO(6)
+# 级的软中断打印不进 fbcon, 同时保留 level 0-5(包括 init 自己的 level 4)。
+# 注意 v41-3 版曾用 4, 结果把 init 全部日志一起屏蔽(level 4 不低于 loglevel 4, 不上屏)。
+echo 1 > /proc/sys/net/ipv6/conf/all/disable_ipv6     2>/dev/null
+echo 1 > /proc/sys/net/ipv6/conf/default/disable_ipv6 2>/dev/null
+echo 6 > /proc/sys/kernel/printk 2>/dev/null
+# 额外保险: 关掉 fbcon 光标闪烁, 从根上掐断 bit_cursor -> osddev_cursor 这条互斥路径
+[ -e /sys/class/graphics/fbcon/cursor_blink ] && echo 0 > /sys/class/graphics/fbcon/cursor_blink 2>/dev/null
 # 日志裁剪: 超过 64KB 只留最后 32KB
 ( while true; do
     SZ=$(wc -c < $LOG 2>/dev/null); [ -z "$SZ" ] && SZ=0
@@ -70,6 +83,10 @@ fi
 mkdir -p /tmp/bin
 for b in hostapd iptables; do
     [ -f /mnt/$b ] && cp -f /mnt/$b /tmp/bin/$b && chmod 755 /tmp/bin/$b
+done
+# 自带件一律先从 initramfs 落到 tmpfs，后面 AP / 认证自救才看得到
+for b in s1shell s1logd s1dhcpd s1auth; do
+    [ -f /bin/$b ] && cp -f /bin/$b /tmp/bin/$b && chmod 755 /tmp/bin/$b
 done
 log "tools staged in RAM: $(ls /tmp/bin 2>/dev/null | tr '\n' ' ')"
 
@@ -162,7 +179,8 @@ if [ -f /mnt/8188eu.ko ] && [ -x /tmp/bin/hostapd ]; then
     insmod /mnt/mac80211.ko 2>/dev/null
     MAC=""
     [ -f /etc/wifi-mac ] && MAC=$(cat /etc/wifi-mac | tr -d ' \r\n')
-    WMACS=$(tr -d ' \r' < /etc/uplink-mac 2>/dev/null | tr '\n' ' ')
+    UM=/etc/uplink-mac; [ -f /mnt/uplink-mac ] && UM=/mnt/uplink-mac
+    WMACS=$(tr -d ' \r' < $UM 2>/dev/null | tr '\n' ' ')
     for W in $WMACS; do
         [ "$MAC" = "$W" ] && MAC=$(echo "$MAC" | sed "s/3D$/3E/")
     done
@@ -178,12 +196,24 @@ if [ -f /mnt/8188eu.ko ] && [ -x /tmp/bin/hostapd ]; then
         sleep 1
     done
     if [ -e /sys/class/net/wlan0 ]; then
+        # 同理: wifi 驱动的 open 也可能在原子上下文 printk, 用 loglevel 窗口挡一下
+        echo 4 > /proc/sys/kernel/printk 2>/dev/null
         ifconfig wlan0 up 2>/dev/null
         ifconfig wlan0 192.168.4.1 netmask 255.255.255.0 2>/dev/null
+        echo 6 > /proc/sys/kernel/printk 2>/dev/null
         ( exec /tmp/bin/hostapd /etc/hostapd.conf >> /tmp/hapd.log 2>&1 ) & echo $! > /tmp/hostapd.pid
         sleep 4
-        [ -f /tmp/udhcpd.leases ] || touch /tmp/udhcpd.leases
-        ( exec udhcpd -f /etc/udhcpd.conf >> /tmp/udhcpd.log 2>&1 ) & echo $! > /tmp/udhcpd.pid
+        # DHCP 用自带的 s1dhcpd：busybox udhcpd 会把 OFFER 单播给"还没有 IP 的客户端"，
+        # 内核 ARP 解析不到就把包丢了，表现为客户端永远拿 APIPA。
+        # s1dhcpd 一律把 OFFER/ACK 发到 255.255.255.255，走二层广播，不需要 ARP。
+        if [ -x /tmp/bin/s1dhcpd ]; then
+            ( exec /tmp/bin/s1dhcpd -i wlan0 -a 192.168.4.1 -n 20 -l 7200 >> /tmp/s1dhcpd.log 2>&1 ) & echo $! > /tmp/s1dhcpd.pid
+            log "dhcp: s1dhcpd up (broadcast replies, pool 192.168.4.50+.20)"
+        else
+            [ -f /tmp/udhcpd.leases ] || touch /tmp/udhcpd.leases
+            ( exec udhcpd -f /etc/udhcpd.conf >> /tmp/udhcpd.log 2>&1 ) & echo $! > /tmp/udhcpd.pid
+            logw "dhcp: s1dhcpd missing, fell back to udhcpd (clients may need static ip)"
+        fi
         log "wifi AP up: $(ifconfig wlan0 | head -1 | tr -s ' ')"
         say "wifi AP ready: 192.168.4.1 (SSID S1-Linux)"
     else
@@ -194,16 +224,17 @@ else
 fi
 
 # ---- 反向通道 agent: 主动连云端 443, 不依赖 SSH 传输层 ----
-# agent 内置在 initramfs (/bin/s1agent)；SD 上的 /s1agent 只作现场覆盖。
+# agent 内置在 initramfs (/bin/s1agent)；SD 根上的 /s1agent 优先于内置版本，
+# 这样现场换二进制只需改 FAT 卡，不必重刷内核。
 # MAGIC / TOKEN / WORKERS 来自 /etc/s1agent.conf (600)，换 token 必须重编镜像。
 for b in s1shell s1logd; do
-    [ -f /bin/$b ] && cp -f /bin/$b /tmp/bin/$b && chmod 755 /tmp/bin/$b
+    [ -f /bin/$b ] && [ ! -f /tmp/bin/$b ] && cp -f /bin/$b /tmp/bin/$b && chmod 755 /tmp/bin/$b
 done
 AGENT_SRC=""
-if [ -f /bin/s1agent ]; then
-    AGENT_SRC=/bin/s1agent
-elif [ -f /mnt/s1agent ]; then
+if [ -f /mnt/s1agent ]; then
     AGENT_SRC=/mnt/s1agent
+elif [ -f /bin/s1agent ]; then
+    AGENT_SRC=/bin/s1agent
 fi
 if [ -n "$AGENT_SRC" ]; then
     cp -f "$AGENT_SRC" /tmp/bin/s1agent 2>/dev/null
@@ -234,6 +265,73 @@ else
 fi
 agent_up()    { agent_alive && [ -n "$(ls /tmp/agent.d 2>/dev/null)" ]; }
 
+# ---- 校园网(SRun)认证自救 ----
+# 判据按用户口径：ping 不通就当认证被卡退，拿本地账密重登门户。
+# 凭据优先用 SD 卡 /mnt/campus.conf（现场可改），否则用 initramfs 里的 /etc/campus.conf。
+campus_conf() {
+    if [ -f /mnt/campus.conf ]; then echo /mnt/campus.conf; return 0; fi
+    if [ -f /etc/campus.conf ]; then echo /etc/campus.conf; return 0; fi
+    return 1
+}
+
+eth0_ip() {
+    _i=$(ifconfig $IFACE 2>/dev/null | grep -o 'inet addr:[0-9.]*' | cut -d: -f2 | head -1)
+    [ -z "$_i" ] && _i=$(ip -4 addr show $IFACE 2>/dev/null | grep -o 'inet [0-9.]*' | head -1 | cut -d' ' -f2)
+    echo "$_i"
+}
+
+net_ok() {
+    # 判据只看"能不能到公网" —— 故意不依赖自家云服务器/VPS。
+    # 原因: VPS 维护、上新功能、重启 s1relay 的时候, 公网本身是通的;
+    # 若把 VPS 可达性混进认证判据, 就会误判成"认证被卡退"去抢槽,
+    # 结果把用户正在用的设备顶下线, 还可能撞上 BAS 限流。
+    ping -c 1 -W 2 223.5.5.5 >/dev/null 2>&1 && return 0
+    ping -c 1 -W 2 1.1.1.1  >/dev/null 2>&1 && return 0
+    # ICMP 被墙时的兜底: 和 223.5.5.5:443 建 TCP (不碰自家 VPS)
+    nc -w 3 223.5.5.5 443 </dev/null >/dev/null 2>&1 && return 0
+    return 1
+}
+
+portal_ok() {
+    # 门户本身是否可达。链路断/校园网维护时, 门户一定不可达, 这时重登纯属白撞 BAS。
+    # 实测: 拔网线 1 分钟, SRun 会话并不会掉(add_time 不变), 插回就恢复。
+    printf 'GET /srun_portal_pc?ac_id=2&theme=pro HTTP/1.0\r\nHost: 10.11.13.8\r\n\r\n' \
+      | nc -w 3 10.11.13.8 80 2>/dev/null | grep -q -i 'HTTP/'
+}
+
+portal_reauth() {
+    C=$(campus_conf) || { logw "auth: no campus.conf present, skip"; return 2; }
+    [ -x /tmp/bin/s1auth ] || { logw "auth: /tmp/bin/s1auth missing, skip"; return 2; }
+    P=$(eth0_ip)
+    [ -z "$P" ] && { logw "auth: eth0 has no ip, skip (not a portal problem)"; return 2; }
+    log "auth: re-login to portal (ip=$P conf=$C)"
+    /tmp/bin/s1auth -c "$C" -i "$P" >> /tmp/s1auth.log 2>&1
+    R=$?
+    if [ "$R" = "0" ]; then log "auth: re-login OK"; say "PORTAL RE-AUTH OK  ip=$P"
+    else logw "auth: re-login rc=$R (see /tmp/s1auth.log)"; fi
+    return $R
+}
+
+# 无感知(被动)探测: 打开门户页, 若本机 MAC 还在门户记忆池(最近两个登录过的 MAC),
+# 服务端会直接放行, 不需要账密。这里只负责"敲门", 成功与否靠 net_ok 复验。
+portal_macauth() {
+    printf 'GET /srun_portal_pc?ac_id=2&theme=pro HTTP/1.0\r\nHost: 10.11.13.8\r\nUser-Agent: Mozilla/5.0\r\n\r\n' \
+        | nc -w 4 10.11.13.8 80 > /dev/null 2>&1
+    sleep 3
+}
+
+# 数一下现在有多少个 s1agent 进程（master + worker 都算）
+# 用 /proc/<pid>/cmdline，避免依赖 ps 的字段格式
+agent_procs() {
+    N=0
+    for d in /proc/[0-9]*; do
+        case "$(tr '\0' ' ' < "$d/cmdline" 2>/dev/null)" in
+            *s1agent*) N=$((N+1)) ;;
+        esac
+    done
+    echo $N
+}
+
 # ---- 旧 SSH 隧道: 客户端在 KEX 阶段卡死, 暂不启用 ----
 # start_tunnel
 
@@ -257,16 +355,23 @@ fi
 # ---- 有线上行: 后台重试, 不阻塞热点与隧道 ----
 ( [ -f /etc/udhcpc.script ] && chmod +x /etc/udhcpc.script 2>/dev/null
   for i in 1 2 3; do [ -e /sys/class/net/$IFACE ] && break; sleep 1; done
-  MACS=$(tr -d ' \r' < /etc/uplink-mac 2>/dev/null | grep -v '^$' | grep -v '^#' | tr '\n' ' ')
+  UM=/etc/uplink-mac; [ -f /mnt/uplink-mac ] && UM=/mnt/uplink-mac
+  MACS=$(tr -d ' \r' < $UM 2>/dev/null | grep -v '^$' | grep -v '^#' | tr '\n' ' ')
   [ -z "$MACS" ] && MACS="none"
-  log "uplink mac candidates: $MACS"
+  log "uplink mac candidates: $MACS (src=$UM)"
   IP=""; ROUND=0
   while [ $ROUND -lt 12 ]; do
       ROUND=$((ROUND+1))
       for M in $MACS; do
+          # AML 网卡驱动会在 dev_open 里(原子上下文)打 printk("ether leave ... multicast"),
+          # 走 console 会触发 "BUG: scheduling while atomic"。这里临时把 loglevel 压到 4,
+          # 把这条 level-4 打印堵在门外, up/down 一完立刻恢复到 6(保住 init 日志)。
+          echo 4 > /proc/sys/kernel/printk 2>/dev/null
           ifconfig $IFACE down 2>/dev/null
-          [ "$M" != "none" ] && ifconfig $IFACE hw ether $M 2>/dev/null && log "eth0 mac -> $M"
+          [ "$M" != "none" ] && ifconfig $IFACE hw ether $M 2>/dev/null
           ifconfig $IFACE up 2>/dev/null
+          echo 6 > /proc/sys/kernel/printk 2>/dev/null
+          [ "$M" != "none" ] && log "eth0 mac -> $M"
           sleep 2
           for t in 1 2 3 4 5; do
               udhcpc -i $IFACE -q -n -t 4 -T 3 -s /etc/udhcpc.script >/dev/null 2>&1
@@ -276,7 +381,16 @@ fi
               sleep 2
           done
           if [ -z "$IP" ]; then log "no dhcp with mac=$M"; continue; fi
-          log "dhcp ok mac=$M ip=$IP, testing uplink..."
+          log "dhcp ok mac=$M ip=$IP real=$(cat /sys/class/net/$IFACE/address 2>/dev/null), testing uplink..."
+          # NAT 立刻开: 未认证时 wlan0 客户端也要能打开校园网门户页，
+          # 登录请求经 NAT 出去后绑定的是盒子的 ip/mac —— 这就是无头登记的唯一入口。
+          if [ -x /tmp/bin/iptables ]; then
+              echo 1 > /proc/sys/net/ipv4/ip_forward 2>/dev/null
+              /tmp/bin/iptables -t nat -C POSTROUTING -o $IFACE -j MASQUERADE 2>/dev/null || /tmp/bin/iptables -t nat -A POSTROUTING -o $IFACE -j MASQUERADE 2>/dev/null
+              /tmp/bin/iptables -C FORWARD -i wlan0 -o $IFACE -j ACCEPT 2>/dev/null || /tmp/bin/iptables -A FORWARD -i wlan0 -o $IFACE -j ACCEPT 2>/dev/null
+              /tmp/bin/iptables -C FORWARD -i $IFACE -o wlan0 -j ACCEPT 2>/dev/null || /tmp/bin/iptables -A FORWARD -i $IFACE -o wlan0 -j ACCEPT 2>/dev/null
+              log "NAT early: wlan0 -> $IFACE (pre-auth portal reachable)"
+          fi
           OK=""
           # 云端地址：与编译 s1agent 时的 -DCLOUD_HOST 保持一致，可从 /etc/cloud-host 覆盖
           CH=$(cat /etc/cloud-host 2>/dev/null)
@@ -286,16 +400,23 @@ fi
               log "UPLINK OK (mac=$M ip=$IP)"
               say "UPLINK OK  mac=$M  ip=$IP"
               if [ -x /tmp/bin/iptables ]; then
-                  echo 1 > /proc/sys/net/ipv4/ip_forward 2>/dev/null
-                  /tmp/bin/iptables -t nat -A POSTROUTING -o $IFACE -j MASQUERADE 2>/dev/null
-                  /tmp/bin/iptables -A FORWARD -i wlan0 -o $IFACE -j ACCEPT 2>/dev/null
-                  /tmp/bin/iptables -A FORWARD -i $IFACE -o wlan0 -j ACCEPT 2>/dev/null
-                  log "NAT enabled: wlan0 -> $IFACE"
+                  log "NAT in place: wlan0 -> $IFACE"
               fi
               ROUND=99
               break
           fi
           log "ip=$IP but no internet with mac=$M"
+          # 拿到了 IP 但没有互联网 = 极可能是门户把认证卡退了（不是断网）。
+          # 用本地账密重登一次，再判一次连通性。
+          if portal_reauth; then
+              if net_ok; then
+                  log "UPLINK OK after portal re-auth (ip=$IP)"
+                  say "UPLINK OK (re-auth)  ip=$IP"
+                  ROUND=99
+                  break
+              fi
+              logw "auth ok but still no internet, continue"
+          fi
           IP=""
       done
       [ "$ROUND" = "99" ] && break
@@ -320,6 +441,13 @@ fi
     DOWN=$((DOWN+30))
     echo $DOWN > /tmp/agent.down 2>/dev/null
     if agent_alive; then
+        # 云端回 NO（池满）时盒子本来就在退避，"没有待命"是正常状态。
+        # 这时重启只会把 worker 再复制一份，让池子更满、拒绝更凶。
+        if tail -n 40 /tmp/agent.log 2>/dev/null | grep -q 'pool full'; then
+            logw "wdog: agent alive, 0 standing by, cloud says pool full -> hold"
+            FAILS=0
+            continue
+        fi
         FAILS=$((FAILS+1))
         logw "wdog: agent alive but 0 standing by (${FAILS}/3)"
         [ "$FAILS" -lt 3 ] && continue
@@ -330,11 +458,20 @@ fi
     FAILS=0
     RESTARTS=$((RESTARTS+1))
     echo $RESTARTS > /tmp/agent.restarts 2>/dev/null
-    loge "wdog: restart #${RESTARTS}"
-    rm -rf /tmp/agent.d 2>/dev/null
+    loge "wdog: restart #${RESTARTS} (agents before=$(agent_procs))"
+    # 先杀干净再起。只覆盖 pid 文件的话，旧 master 和它那 16 个 worker 会留着，
+    # 每重启一次 worker 就多一整份（16 -> 32 -> 64），云端只能一路拒绝下去。
+    AP=$(cat /tmp/agent.pid 2>/dev/null)
+    [ -n "$AP" ] && kill -TERM "$AP" 2>/dev/null
     sleep 2
+    killall -9 s1agent 2>/dev/null
+    sleep 1
+    rm -rf /tmp/agent.d 2>/dev/null
+    sleep 1
     if [ -x /tmp/bin/s1agent ]; then
         ( exec /tmp/bin/s1agent >> /tmp/agent.log 2>&1 < /dev/null ) & echo $! > /tmp/agent.pid
+        sleep 3
+        log "wdog: agents after start=$(agent_procs)"
     fi
     if [ "$RESTARTS" -ge 3 ]; then
         RESTARTS=0
@@ -404,15 +541,22 @@ fi
             loge "ap: reloading hostapd after 3 failed re-adds"
             HP=$(cat /tmp/hostapd.pid 2>/dev/null); [ -n "$HP" ] && kill -9 "$HP" 2>/dev/null
             sleep 2
+            echo 4 > /proc/sys/kernel/printk 2>/dev/null
             ifconfig wlan0 down 2>/dev/null; sleep 1; ifconfig wlan0 up 2>/dev/null
             ifconfig wlan0 192.168.4.1 netmask 255.255.255.0 2>/dev/null
+            echo 6 > /proc/sys/kernel/printk 2>/dev/null
             ( exec /tmp/bin/hostapd /etc/hostapd.conf >> /tmp/hapd.log 2>&1 ) & echo $! > /tmp/hostapd.pid
             sleep 4
             WIP=0
         fi
     fi
-    # udhcpd
-    if ! pid_alive /tmp/udhcpd.pid; then
+    # DHCP
+    if [ -x /tmp/bin/s1dhcpd ]; then
+        if ! pid_alive /tmp/s1dhcpd.pid; then
+            logw "ap: s1dhcpd gone, restarting"
+            ( exec /tmp/bin/s1dhcpd -i wlan0 -a 192.168.4.1 -n 20 -l 7200 >> /tmp/s1dhcpd.log 2>&1 ) & echo $! > /tmp/s1dhcpd.pid
+        fi
+    elif ! pid_alive /tmp/udhcpd.pid; then
         logw "ap: udhcpd gone, restarting"
         [ -f /tmp/udhcpd.leases ] || touch /tmp/udhcpd.leases
         ( exec udhcpd -f /etc/udhcpd.conf >> /tmp/udhcpd.log 2>&1 ) & echo $! > /tmp/udhcpd.pid
@@ -431,6 +575,65 @@ fi
             ( exec /tmp/bin/s1logd >> /tmp/s1logd.log 2>&1 < /dev/null ) & echo $! > /tmp/s1logd.pid
         fi
     fi
+  done ) &
+
+# ---- 守护 D: 认证常驻 (盒子固定占一个在线槽, 被顶掉就自己抢回来) ----
+# 用户口径: "这台设备我允许常驻无感知, 但你需要自己感知认证来维持无感知;
+#            我其他设备自己抢最后一个槽位"。
+# 所以: 15s 探一次, 连续 30s 没网才动手; 先敲门试无感知, 不行再用账密登录。
+# 失败不空转: 60 -> 120 -> 300 -> 600s 指数退避封顶, 别把 BAS 打成肉酱。
+# (踩过的坑: 账号 2 台设备满时 srun 仍回 ecode=0, 但没有会话, 旧版按 106s 空转重登)
+( BAD=0; FAILN=0; MODE=-
+  while true; do
+    sleep 15
+    [ -z "$(eth0_ip)" ] && continue          # 没 IP 是在要 DHCP, 不是认证问题
+    if net_ok; then
+        if [ "$BAD" -ge 15 ] || [ "$FAILN" -gt 0 ]; then
+            log "auth-wd: internet back (via ${MODE}, fails=$FAILN)"
+            say "NET BACK  ip=$(eth0_ip)"
+        fi
+        BAD=0; FAILN=0; MODE=-
+        continue
+    fi
+    BAD=$((BAD+15))
+    [ "$BAD" -lt 30 ] && continue            # 30s 内的抖动不动作, 免得反复重登
+    BAD=0
+    # 先分清"认证掉了"还是"链路/门户本身不通": 后者重登毫无意义, 只会白撞 BAS。
+    if ! portal_ok; then
+        logw "auth-wd: portal unreachable -> skip re-auth (link/portal issue, not auth)"
+        sleep 30
+        continue
+    fi
+    logw "auth-wd: no internet 30s -> try mac-auth (passive)"
+    portal_macauth
+    if net_ok; then
+        MODE=macauth
+        log "auth-wd: mac-auth restored internet (passive hit)"
+        say "AUTH: mac-auth ok  ip=$(eth0_ip)"
+        FAILN=0
+        continue
+    fi
+    logw "auth-wd: passive miss -> password re-login (fail=$FAILN)"
+    if portal_reauth; then
+        if net_ok; then
+            MODE=pass
+            log "auth-wd: re-login restored internet"
+            say "AUTH: re-login ok  ip=$(eth0_ip)"
+            FAILN=0
+            continue
+        fi
+        logw "auth-wd: re-login returned ok but internet still down"
+    fi
+    FAILN=$((FAILN+1))
+    case $FAILN in
+      1) CD=60 ;;
+      2) CD=120 ;;
+      3) CD=300 ;;
+      *) CD=600 ;;
+    esac
+    logw "auth-wd: fail #$FAILN -> back off ${CD}s (protect BAS)"
+    say "AUTH FAIL #$FAILN, backoff ${CD}s"
+    sleep $CD
   done ) &
 
 # ---- 对时: 联网后重试, 直到年份正常 ----
@@ -454,4 +657,3 @@ while true; do
     log "shell exited, respawning"
     sleep 1
 done
-

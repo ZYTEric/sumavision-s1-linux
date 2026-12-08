@@ -29,6 +29,7 @@ src/rootfs/etc/s1agent.conf
 src/rootfs/etc/cloud-host
 src/rootfs/etc/uplink-mac
 src/rootfs/etc/wifi-mac
+src/rootfs/etc/campus.conf
 src/rootfs/etc/tunnel_key
 src/rootfs/etc/authorized_keys
 src/rootfs/etc/dropbear_rsa_host_key
@@ -37,11 +38,12 @@ token.txt
 S1.env
 *.log
 
-# ---- 原始工作记录不公开（索引见 archive/README.md）----
-archive/records/
-
 # ---- 编辑器 ----
 .vscode/
 .idea/
 .DS_Store
 Thumbs.db
+
+# 原始工作记录不公开（对外只有整理过的 archive/trial-and-error.md）
+archive/records/
+

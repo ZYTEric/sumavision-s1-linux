@@ -5,29 +5,30 @@
 
 - 硬件：[`docs/hardware.md`](docs/hardware.md)
 - 构建与刷写：[`docs/build.md`](docs/build.md)
+- 校园网自动认证：[`docs/campus-auth.md`](docs/campus-auth.md)
 - 反向通道协议：[`docs/protocol.md`](docs/protocol.md)
 - 日志通道：[`docs/log-channel.md`](docs/log-channel.md)
-- 踩过的坑（结论版）：[`docs/pitfalls.md`](docs/pitfalls.md)
-- 试错台账（过程版）：[`archive/trial-and-error.md`](archive/trial-and-error.md)
+- 踩过的坑：[`docs/pitfalls.md`](docs/pitfalls.md)
 
 ---
 
 ## 当前状态
 
-最后验证：2026-12-07，镜像 `uImage-v34.img`（6,006,512 B，md5
-`5174aed771a8a115b7feecf3055de20c`），真机连续运行超过 40 分钟。
+最后验证：2026-12-08，镜像 `uImage-v41.img` 第 6 版（6,046,520 B，md5
+`7F786E41B11651D99DDE741031F66D2D`），真机多轮上电 + 断网重测通过。
 
 | 指标 | 实测 | 说明 |
 |---|---|---|
-| 心跳间隔 | 120.0 秒 | 5 条/10 分钟，`up=24/144/264/384/504` |
-| 睡眠自检 | `sleep200=1000 sleep500=500` | 请求 200ms 实睡 1000ms，仅冷路径一次 |
-| 主循环频率 | 500 次/分钟 | `loops` 每分钟精确 +500 |
-| 正文流量 | 30 行 / 1.7 KB / 9.5 分钟 | |
-| 服务端计数 | `hb_skipped=0 dropped=0` | 无超频、无灌数据 |
-| 序号 | `seq` 单调递增，无重复行 | 重连不回退 |
+| 上电到联网 | 43 秒 | `init` 27.7 s → `eth0 mac` 37.0 s → DHCP 42.2 s → `UPLINK OK` 43.2 s |
+| 认证 | 全自动 | 无感知优先，miss 走账密，账号密码在板上 |
+| 掉线自愈 | 60 秒拔线 → 自动恢复 | 插回 45 s 内 ping 恢复，会话不重建 |
+| 无效重登 | 0 次 | 门户不可达时门禁拦下，只留一行告警 |
+| 日志 | 零 backtrace | 六版迭代后 `ifconfig` 的原子上下文 BUG 消失 |
+| 时间基座 | `/proc/uptime` + ARM `svc` | 静态 uClibc 时间函数全失效，见 `docs/pitfalls.md` |
 
-一句话：**日志通道与心跳节拍已经完全正常**。之前每分钟几千行的洪流，
-根因是静态 uClibc 的时间函数在这块板子上失效，详见 `docs/pitfalls.md`。
+一句话：**这台盒子现在插电就能自己认证上网，掉线自己抢回来**。
+认证算法在真机上验证通过，六版镜像把"认证成功 8 秒后整机静默"的内核
+控制台死锁也一起解决了。
 
 ## 它现在能做什么
 
@@ -36,6 +37,8 @@
 | 从 SD 卡引导（不碰 NAND） | ✅ |
 | 根文件系统全在 RAM，断电即复位 | ✅ |
 | 有线 DHCP 上网（可借用已认证设备的 MAC） | ✅ |
+| **校园网 SRun 门户自动认证（账密 + 无感知）** | ✅ |
+| **认证守护：掉线自动重登、退避、门户门禁** | ✅ |
 | 开放热点 `S1-Linux`，`192.168.4.1`，DHCP 池 `.100–.200` | ✅ |
 | 反向通道：盒子主动连云 443，云端拿到 `19080/19081/19082` 三个入口 | ✅ |
 | 日志上云：正文 + 心跳 + 每 5 分钟计数 | ✅ |
@@ -54,6 +57,8 @@
         ├─ 挂 proc/sys/dev，起 syslog 环形缓冲（/tmp/s1.log）
         ├─ insmod 8188eu.ko rtw_initmac=<wifi-mac>
         ├─ udhcpc 走 eth0（MAC 来自 /etc/uplink-mac）
+        ├─ s1auth 认证校园网门户（凭据来自 /etc/campus.conf，无感知优先）
+        ├─ 起 auth-wd 守护：探网 → 门禁 → 无感知/账密 → 退避
         ├─ hostapd + udhcpd -f 起热点
         ├─ s1shell 127.0.0.1 2325     ← 云端 19080 的落点
         ├─ /bin/tunnel.sh（旧方案，现已由 s1agent 取代）
@@ -84,17 +89,16 @@ python3 tools/mk-uimage.py "$KSRC/arch/arm/boot/zImage" uImage.img 0x80008000
 # 3. 写卡（FAT32，文件名必须是 uImage_recovery）
 #    Windows: 见 tools/flash.ps1，务必 WriteThrough + Flush(true) 后再弹出
 
-# 4. 配置：模板里故意没有值，自己生成
-cp src/rootfs/etc/s1agent.conf.example <rootfs>/etc/s1agent.conf
-printf 'MAGIC=%s\nTOKEN=%s\nWORKERS=16\n' "$(openssl rand -hex 8)" "$(openssl rand -hex 12)" \
-  >> <rootfs>/etc/s1agent.conf
-cp src/rootfs/etc/uplink-mac.example   <rootfs>/etc/uplink-mac   # 填要借用的 MAC
-cp src/rootfs/etc/wifi-mac.example     <rootfs>/etc/wifi-mac
+# 4. 配置
+cp src/rootfs/etc/s1agent.conf.example  <rootfs>/etc/s1agent.conf   # 填自己的 MAGIC/TOKEN
+cp src/rootfs/etc/uplink-mac.example    <rootfs>/etc/uplink-mac     # 填要借用的 MAC
+cp src/rootfs/etc/wifi-mac.example      <rootfs>/etc/wifi-mac
+cp src/rootfs/etc/campus.conf.example   <rootfs>/etc/campus.conf    # 填校园网账号/门户地址
 
 # 5. 断电状态下插卡、上电。约 40–60 秒后开始回池
 ```
 
-云端侧需要一个能接受 `HELLO/T/P` 协议的对端。`src/server/s1relay.py` 是本项目
+云端侧需要一个能接受 `HELLO/T/L` 协议的对端。`src/server/s1relay.py` 是本项目
 自用的参考实现（纯 Python，无第三方依赖），凭据全部走环境变量，不含任何硬编码密钥。
 
 ## 仓库结构
@@ -106,15 +110,18 @@ cp src/rootfs/etc/wifi-mac.example     <rootfs>/etc/wifi-mac
 ├── docs/
 │   ├── hardware.md        硬件、启动链、存储布局
 │   ├── build.md           工具链、编译、写卡、校验
+│   ├── campus-auth.md     SRun 门户认证算法、无感知、守护策略、排错
 │   ├── protocol.md        HELLO/T/P 反向通道协议与 443 分流
 │   ├── log-channel.md     S1LOG 日志通道、预算、服务端落盘
-│   └── pitfalls.md        已知坑与死路（结论版）
+│   └── pitfalls.md        已知坑与死路（含时间基座事故、控制台死锁）
 ├── src/
 │   ├── rootfs/
-│   │   ├── init           initramfs 的 init（开机编排，460 行 sh）
+│   │   ├── init           initramfs 的 init（开机编排 + 认证守护，800 行 sh）
 │   │   ├── etc/           hostapd / udhcpd / passwd / *.example
 │   │   └── bin/           s1-poweroff, s1-reboot
 │   ├── agent/
+│   │   ├── s1auth.c       SRun 门户认证客户端（纯 socket + 自实现哈希）
+│   │   ├── s1dhcpd.c      精简 DHCP 服务端（给热点用）
 │   │   ├── s1agent.c      反向通道客户端（待命池 + 隧道）
 │   │   ├── s1logd.c       日志上行（正文 + 心跳 + 自观测）
 │   │   └── s1shell.c      绑地址的裸 TCP shell（busybox nc 没有 -s）
@@ -124,10 +131,18 @@ cp src/rootfs/etc/wifi-mac.example     <rootfs>/etc/wifi-mac
 │   ├── build.sh           内核 + initramfs 构建
 │   ├── mk-uimage.py       uImage 打包（含 hcrc/dcrc）
 │   ├── flash.ps1          写卡 + 校验 + 强制弹出
-│   └── boxsh.ps1          从本机经云端进盒子 shell
+│   ├── chk-initramfs.sh   校验 cpio 里的 /init 与关键二进制
+│   ├── boxsh.ps1          从本机经云端进盒子 shell
+│   ├── srun-*.js          门户算法在 Node 侧的复现与对照实验
+│   ├── esp32/             ESP32 串口黑匣子固件（抓盒子的启动日志）
+│   ├── soak/              长跑采样（probe.py + soak-run.ps1）
+│   └── net/               本机路由/门户可达性排查脚本
 └── archive/
-    └── trial-and-error.md  试错台账：两天里所有走不通的路
+    └── trial-and-error.md  试错台账：两晚里所有走不通的路
 ```
+
+工作目录（`build-*/`、`backup-*/`、`sources/`、`_private/` 等）一律不入库，
+`.gitignore` 里逐条列了。
 
 ## 安全说明（重要）
 
@@ -139,10 +154,10 @@ cp src/rootfs/etc/wifi-mac.example     <rootfs>/etc/wifi-mac
   识别盒子；运维入口只绑 `127.0.0.1`
 
 **因此，在把这份镜像拿去用之前，请自己生成一对 `MAGIC`/`TOKEN`**。
-仓库里的模板刻意留空，不要复用任何教程里的示例值 —— 那等于把盒子的反向通道交给别人。
+不要复用任何公开示例里的值 —— 那等于把盒子的反向通道交给别人。
 
 仓库里**不包含**任何真实凭据、私钥、主机密钥、真实 MAC 与云端地址，
-相关位置全部是空的 `.example` 占位。
+相关位置全部是 `.example` 占位。
 
 另外，`uplink-mac` 机制是"借用一台已通过 Portal 认证的设备的 MAC 来复用它的
 会话"。这在技术上成立，但**是否合规取决于你所处网络的管理规定**，请自行判断。
@@ -241,7 +256,61 @@ busybox init 起子进程 + 看护重启，抓到的是包装 shell。
 - 排除一个误报：`udhcpd gone` 只出现在旧 bootid 的日志里，当前 boot 的行为 0，
   内存中只有 1 个 `-f` 实例
 
-## 三条教训
+## 2026-12-08 · 校园网认证与内核死锁
+
+前一天的通路是"借一台已认证设备的 MAC 复用会话"。这一天把认证搬到了板上：
+盒子自己拿账密换会话，自己守着不掉。
+
+**认证算法**（细节见 `docs/campus-auth.md`）。本校门户是
+`SRunCGIAuthIntfSvr V1.18 B20220725`，取质询 → 登录 → 查会话三个 CGI。
+对齐门户 JS 的过程中有三个反直觉点：`password` 参数带 `{MD5}` 前缀但值必须是
+`HMAC-MD5(token, pass)`；`info` 里放的是**明文密码**再 XXTEA 加密；base64 用的是
+门户自带的乱序字母表。还有一条：**`ecode==0` 不等于成功**，账号错时 ecode
+也是 0，必须同时看 `error`。
+
+**真正的难题不在认证，在它成功之后。** 认证通过约 8 秒，串口全静默、热点消失、
+ping 断。串口抓到的是：
+
+```
+addrconf_rs_timer (软中断) → printk → vt_console_print → fbcon 光标
+  → bit_cursor → osd_cursor → osddev_cursor → mutex_lock
+  → scheduling while atomic → __schedule_bug 再 printk → console_sem 占死
+```
+
+软中断里打了一条 printk，一路走到 OSD 驱动里去拿互斥锁。逐版拆：
+
+| 版本 | 改动 | 真机结果 |
+|---|---|---|
+| v41-3 | 关 IPv6 + `printk=4` | 卡死消失，**但 init 自己的日志也全没了** |
+| v41-4 | `printk=6` + `cursor_blink=0` + 退避 | 日志回来，立刻冒出 `ifconfig` 的 BUG |
+| v41-5 | 给三处 `ifconfig` 套 loglevel 窗口 | BUG 消失，只剩 init 前的两条 `swapper` 警告 |
+| **v41-6** | 加 `portal_ok()` 门户门禁 + 恢复留痕 | 断网 1 分钟：零无效重登，插回 45 s 自动恢复 |
+
+**这一版最值钱的发现**是 v41-4 暴露出来的：`ifconfig eth0 up` 时内核网卡驱动在
+原子上下文里打了一条 `KERN_WARNING`（`ether leave all muticast module`），
+调用链是 `devinet_ioctl → __dev_open → set_multicast_list → printk`。
+也就是说 `loglevel=4` 一直在替我们挡枪 —— "改 4 就干净、改 6 就冒 BUG"
+不是玄学，是那条日志被屏蔽了而已。修法不是把日志调低，是**把 `ifconfig`
+包进一个 loglevel 窗口**：进窗口降到 4，出窗口立刻回 6。
+
+**认证守护的两次断网实测**也纠正了一个认知：短暂掉线 **SRun 会话不会注销**
+（拔线 1 分钟，`add_time` 一分未变）。所以"没网"不等于"认证掉了"，
+盲目重登只会白撞 BAS、还可能触发限流。v41-6 的门禁就是为此加的：
+门户本身不可达时直接跳过，只留一行
+`auth-wd: portal unreachable -> skip re-auth`。
+
+**版本台账（v41 系列）**：
+
+| 版本 | 大小 | md5 | 备注 |
+|---|---|---|---|
+| v41-1 | 6,045,316 | `1652e60fa116135c8bbe903e919c9170` | 首次认证成功，8 s 后 fbcon 卡死 |
+| v41-2 | 6,045,252 | `f3607ca2ecbaa094b88bef86cecd0212` | 加认证常驻，未单独上机 |
+| v41-3 | 6,045,276 | `8e5d45e6d997b8fdd649956e28187a93` | 关 IPv6 + printk4 |
+| v41-4 | 6,046,556 | `2f3ee74bf390cce687bbe28553cf1264` | printk6 + cursor_blink0 + 退避 |
+| v41-5 | 6,046,240 | `73e790a9b4dd92373fc7bc1f454bf283` | + 三处 loglevel 窗口 |
+| **v41-6** | **6,046,520** | **`7F786E41B11651D99DDE741031F66D2D`** | + 门户门禁、恢复日志 |
+
+## 四条教训
 
 1. **单侧计数不能作为归因依据**。`wchar`、日志行数、`bytes_received` 都可能
    因为看护结构、轮转、重复解析而失真。`SIGSTOP` 做归零实验才是硬证据。
@@ -249,3 +318,6 @@ busybox init 起子进程 + 看护重启，抓到的是包装 shell。
    这个 bug 大概只需要两个镜像而不是六个。
 3. **平台级异常要先证伪"平台是好的"**。花在 dropbear、select、socketpair 上的
    时间，本质都是先假设 libc 正常。一个 20 行的 `sleep` 对照实验能省一整天。
+4. **把日志调低会把 bug 一起调没**。`loglevel=4` 让 `ifconfig` 的原子上下文
+   BUG"消失"了六个小时，实际是那条警告被屏蔽。看不见不等于不存在，
+   调低日志前先问一句：它挡住了什么。

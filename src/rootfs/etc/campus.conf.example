@@ -1,0 +1,19 @@
+# /etc/campus.conf —— 校园网 SRun 门户凭据（模板；本仓库不提供任何可用值）
+#
+# 两种放法，init 优先用 SD 卡根目录那份（现场改完不用重刷镜像）：
+#   /mnt/campus.conf      SD 卡 FAT 分区根目录
+#   /etc/campus.conf      initramfs 内
+#
+# CAMPUS_USER  账号
+# CAMPUS_PASS  密码。以明文存放，只在内存里，断电即消失
+# CAMPUS_AC    门户的 ac_id。这个值各校/各接入点不同，填错会 auth_info_error
+#
+# 门户地址（portal host）目前硬编码在 init 的 portal_ok / portal_macauth /
+# portal_reauth 三处（默认指向一个内网 IP，`Host:` 头也写死了），
+# 换学校需要改这三处再重编镜像。
+#
+# 权限建议 0600。
+
+CAMPUS_USER=
+CAMPUS_PASS=
+CAMPUS_AC=

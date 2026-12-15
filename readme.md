@@ -36,11 +36,11 @@
 |---|---|
 | 从 SD 卡引导（不碰 NAND） | ✅ |
 | 根文件系统全在 RAM，断电即复位 | ✅ |
-| 有线 DHCP 上网（可借用已认证设备的 MAC） | ✅ |
+| 有线 DHCP 上网（可借用已认证设备的 MAC，常驻续租不再 2h 掉线） | ✅ |
 | **校园网 SRun 门户自动认证（账密 + 无感知）** | ✅ |
 | **认证守护：掉线自动重登、退避、门户门禁** | ✅ |
 | 开放热点 `S1-Linux`，`192.168.4.1`，DHCP 池 `.100–.200` | ✅ |
-| 反向通道：盒子主动连云 443，云端拿到 `19080/19081/19082` 三个入口 | ✅ |
+| 反向通道：盒子主动连云 9443（443 让给网页 https），云端拿到 `19080/19081/19082` 三个入口 | ✅ |
 | 日志上云：正文 + 心跳 + 每 5 分钟计数 | ✅ |
 | HDMI 控制台（`console=tty0`，不静屏） | ✅ |
 | 断电安全（`s1-poweroff` 先 sync 再 `poweroff -f`） | ✅ |
@@ -56,14 +56,14 @@
      → /init
         ├─ 挂 proc/sys/dev，起 syslog 环形缓冲（/tmp/s1.log）
         ├─ insmod 8188eu.ko rtw_initmac=<wifi-mac>
-        ├─ udhcpc 走 eth0（MAC 来自 /etc/uplink-mac）
+        ├─ udhcpc 走 eth0（MAC 来自 /etc/uplink-mac；拿到租约后不退出了，后台自动续租）
         ├─ s1auth 认证校园网门户（凭据来自 /etc/campus.conf，无感知优先）
         ├─ 起 auth-wd 守护：探网 → 门禁 → 无感知/账密 → 退避
         ├─ hostapd + udhcpd -f 起热点
         ├─ s1shell 127.0.0.1 2325     ← 云端 19080 的落点
         ├─ /bin/tunnel.sh（旧方案，现已由 s1agent 取代）
-        ├─ s1agent  → 向云端 443 建 WORKERS 条待命连接
-        └─ s1logd   → 向云端 443 建 1 条日志连接
+        ├─ s1agent  → 向云端 9443 建 WORKERS 条待命连接
+        └─ s1logd   → 向云端 9443 建 1 条日志连接
 ```
 
 设计上有三条硬约束，代码里到处能看到它们的影子：
@@ -111,7 +111,7 @@ cp src/rootfs/etc/campus.conf.example   <rootfs>/etc/campus.conf    # 填校园�
 │   ├── hardware.md        硬件、启动链、存储布局
 │   ├── build.md           工具链、编译、写卡、校验
 │   ├── campus-auth.md     SRun 门户认证算法、无感知、守护策略、排错
-│   ├── protocol.md        HELLO/T/P 反向通道协议与 443 分流
+│   ├── protocol.md        HELLO/T/P 反向通道协议与 9443 端口分流
 │   ├── log-channel.md     S1LOG 日志通道、预算、服务端落盘
 │   └── pitfalls.md        已知坑与死路（含时间基座事故、控制台死锁）
 ├── src/
@@ -158,7 +158,7 @@ _private/       凭据、私有复盘记录、串口日志（永不外发）
 
 - 热点开放，任何能收到信号的人都能连上，也能访问 `192.168.4.1`
 - 盒子上没有密码、没有密钥交换、没有 TLS
-- 所有对外暴露都靠云端那台机器：只监听 443，按首字节分流，凭 `MAGIC` + `TOKEN`
+- 所有对外暴露都靠云端那台机器：只监听 9443，按首字节分流，凭 `MAGIC` + `TOKEN`
   识别盒子；运维入口只绑 `127.0.0.1`
 
 **因此，在把这份镜像拿去用之前，请自己生成一对 `MAGIC`/`TOKEN`**。

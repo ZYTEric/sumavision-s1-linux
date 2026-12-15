@@ -43,7 +43,7 @@
 #define CLOUD_HOST "203.0.113.10"   /* 改成你的 relay 公网 IP */
 #endif
 #ifndef CLOUD_PORT
-#define CLOUD_PORT 443
+#define CLOUD_PORT 9443   /* v43: relay 已让出 443 给 nginx，盒子改连 9443 */
 #endif
 #ifndef TOKEN
 #define TOKEN "changeme"

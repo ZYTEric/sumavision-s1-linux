@@ -32,20 +32,28 @@ LOG_MAX=65536
 LOG_KEEP=32768
 now_ms() { read U _ < /proc/uptime; echo $(( ${U%.*} * 1000 )); }
 logf() { _lv=$1; _tag=$2; shift 2; printf '%s %s %s %s\n' "$(now_ms)" "$_lv" "$_tag" "$*" >> $LOG 2>/dev/null; }
-log()  { logf I init "$*"; echo "s1-init: $*" > /dev/kmsg 2>/dev/null; }
-logw() { logf W init "$*"; echo "s1-init: WARN: $*" > /dev/kmsg 2>/dev/null; }
-loge() { logf E init "$*"; echo "s1-init: ERR: $*" > /dev/kmsg 2>/dev/null; }
+# v42: init 自己的日志改直写 /dev/ttyS0, 不再经过 /dev/kmsg/printk。
+# 原因: printk 的 console_sem 一旦被占死(见下面 fbcon 死锁说明), "echo > /dev/kmsg"
+# 会永久阻塞, 而它就在 init 的主流程上。实测卡在 "dhcp: s1dhcpd up" 之前(32.873s):
+# s1dhcpd 已经在工作、AP 在广播、22 在监听, 但 init 再也不往下走了。
+# tty 字符设备写走的是 uart 驱动自己的锁, 不经过 console_sem, 内核 printk 死锁时仍可输出。
+say_tty() { printf 's1-init: %s\n' "$*" > /dev/ttyS0 2>/dev/null; }
+log()  { logf I init "$*"; say_tty "$*"; }
+logw() { logf W init "$*"; say_tty "WARN: $*"; }
+loge() { logf E init "$*"; say_tty "ERR: $*"; }
 
 # ---- 关 IPv6 + 降 console 日志级别: 治 fbcon 在软中断里打印导致的内核卡死 ----
 # 症状(串口实测): addrconf_rs_timer(软中断) -> printk -> vt_console_print ->
 #   fbcon 光标 -> osddev_cursor -> mutex_lock(原子上下文) -> "scheduling while atomic"
 #   -> __schedule_bug 再 printk -> 递归, console_sem 被占死 -> 全系统卡住, UART 静默。
-# 这台盒子完全不用 IPv6, 直接关掉; 再把 console_loglevel 定为 6, 让 KERN_INFO(6)
-# 级的软中断打印不进 fbcon, 同时保留 level 0-5(包括 init 自己的 level 4)。
-# 注意 v41-3 版曾用 4, 结果把 init 全部日志一起屏蔽(level 4 不低于 loglevel 4, 不上屏)。
+# 这台盒子完全不用 IPv6, 直接关掉; console_loglevel 常驻 4 (>=KERN_WARNING 不上屏)。
+# level 4 挡住驱动在软中断里打的 INFO/WARNING, 从源头避免 printk 撞 console_sem;
+# 而 BUG/Oops/Call trace 属于 level<=3, 照样打得出来, 不会瞎。
+# v41-3 用 4 的教训是 "init 日志也没了", v42 的解法是 init 日志不再走 printk(见上面的 say_tty)。
+# 注意: 下面所有 ifconfig/iпlink 窗口里的 "echo 6" 都已改成 "echo 4", 否则窗口一关死锁又回来。
 echo 1 > /proc/sys/net/ipv6/conf/all/disable_ipv6     2>/dev/null
 echo 1 > /proc/sys/net/ipv6/conf/default/disable_ipv6 2>/dev/null
-echo 6 > /proc/sys/kernel/printk 2>/dev/null
+echo 4 > /proc/sys/kernel/printk 2>/dev/null
 # 额外保险: 关掉 fbcon 光标闪烁, 从根上掐断 bit_cursor -> osddev_cursor 这条互斥路径
 [ -e /sys/class/graphics/fbcon/cursor_blink ] && echo 0 > /sys/class/graphics/fbcon/cursor_blink 2>/dev/null
 # 日志裁剪: 超过 64KB 只留最后 32KB
@@ -59,7 +67,7 @@ echo 6 > /proc/sys/kernel/printk 2>/dev/null
 # 同时打到 HDMI(tty0), 不接串口也能看见状态
 say() { printf '\r%s\n' "$*" > /dev/tty0 2>/dev/null; }
 
-log "==== S1 Linux boot (v27 stateless+wdog) ===="
+log "==== S1 Linux boot (v43 stateless+wdog+dhcp-renew, cloud 9443) ===="
 log "kernel: $(uname -a)"
 
 # ---- 熵源自检: dropbear 的 KEX 全靠它, 缺了会静默死 ----
@@ -200,7 +208,7 @@ if [ -f /mnt/8188eu.ko ] && [ -x /tmp/bin/hostapd ]; then
         echo 4 > /proc/sys/kernel/printk 2>/dev/null
         ifconfig wlan0 up 2>/dev/null
         ifconfig wlan0 192.168.4.1 netmask 255.255.255.0 2>/dev/null
-        echo 6 > /proc/sys/kernel/printk 2>/dev/null
+        echo 4 > /proc/sys/kernel/printk 2>/dev/null
         ( exec /tmp/bin/hostapd /etc/hostapd.conf >> /tmp/hapd.log 2>&1 ) & echo $! > /tmp/hostapd.pid
         sleep 4
         # DHCP 用自带的 s1dhcpd：busybox udhcpd 会把 OFFER 单播给"还没有 IP 的客户端"，
@@ -223,7 +231,7 @@ else
     log "wifi assets missing on SD, AP skipped"
 fi
 
-# ---- 反向通道 agent: 主动连云端 443, 不依赖 SSH 传输层 ----
+# ---- 反向通道 agent: 主动连云端 9443 (v43 起 443 让给网页 https), 不依赖 SSH 传输层 ----
 # agent 内置在 initramfs (/bin/s1agent)；SD 根上的 /s1agent 优先于内置版本，
 # 这样现场换二进制只需改 FAT 卡，不必重刷内核。
 # MAGIC / TOKEN / WORKERS 来自 /etc/s1agent.conf (600)，换 token 必须重编镜像。
@@ -252,14 +260,14 @@ fi
 pid_alive() { [ -f "$1" ] && [ -d "/proc/$(cat "$1" 2>/dev/null)" ]; }
 agent_alive() { [ -f /tmp/agent.pid ] && [ -d "/proc/$(cat /tmp/agent.pid 2>/dev/null)" ]; }
 
-# ---- 日志回传 (S1LOG): 走 443 独立连接, 不进 agent 池, 不占 worker ----
+# ---- 日志回传 (S1LOG): 走 9443 独立连接, 不进 agent 池, 不占 worker ----
 # 只读 /tmp/s1.log, 环形缓冲由上面的 logf 维护; 服务端按 bootid/seq 去重,
 # 所以本进程被看护重启时必须靠 /tmp/s1logd.state 续上 bootid/seq/offset
 echo 0 > /tmp/agent.down 2>/dev/null
 echo 0 > /tmp/agent.restarts 2>/dev/null
 if [ -x /tmp/bin/s1logd ]; then
     ( exec /tmp/bin/s1logd >> /tmp/s1logd.log 2>&1 < /dev/null ) & echo $! > /tmp/s1logd.pid
-    log "s1logd: started (log uplink -> cloud 443, S1LOG v1)"
+    log "s1logd: started (log uplink -> cloud 9443, S1LOG v1)"
 else
     logw "s1logd: missing, log uplink disabled"
 fi
@@ -278,6 +286,40 @@ eth0_ip() {
     _i=$(ifconfig $IFACE 2>/dev/null | grep -o 'inet addr:[0-9.]*' | cut -d: -f2 | head -1)
     [ -z "$_i" ] && _i=$(ip -4 addr show $IFACE 2>/dev/null | grep -o 'inet [0-9.]*' | head -1 | cut -d' ' -f2)
     echo "$_i"
+}
+
+# ---- DHCP 常驻续租 (v43) ----
+# 以前用 `udhcpc -q`(拿完租约就退出)，没人续租：校园网租约 2 小时一到就掉线，
+# 要等旧的自愈链十几分钟才拉回来。现在启动时仍按 MAC 轮换探测，但拿到租约的
+# 那个 udhcpc 只用 -n(拿不到才退出)、不加 -q，留在后台在 T1 自动 RENEW；
+# 续租/重绑失败时 udhcpc 自己会走 deconfig -> DISCOVER，拿到新租约后 bound
+# 事件恢复 IP，后面的 auth-wd / agent / wdog 照旧接管。
+# 返回 0 = 已拿到 IP 且续租进程在跑；返回 1 = 本轮失败(进程已收掉)。
+udhcpc_alive() {
+    for d in /proc/[0-9]*; do
+        case "$(tr '\0' ' ' < "$d/cmdline" 2>/dev/null)" in
+            *udhcpc*) return 0 ;;
+        esac
+    done
+    return 1
+}
+dhcp_start() {   # $1 = 最多等多少秒
+    killall udhcpc 2>/dev/null
+    sleep 1
+    udhcpc -i $IFACE -n -t 4 -T 3 -s /etc/udhcpc.script </dev/null >/dev/null 2>&1 &
+    _dhpid=$!
+    _dhn=0
+    while [ $_dhn -lt "${1:-20}" ]; do
+        sleep 1
+        _dhn=$((_dhn+1))
+        _dhip=$(eth0_ip)
+        if [ -n "$_dhip" ] && [ "$_dhip" != "0.0.0.0" ]; then return 0; fi
+        kill -0 $_dhpid 2>/dev/null || break
+    done
+    kill $_dhpid 2>/dev/null
+    sleep 1
+    kill -9 $_dhpid 2>/dev/null
+    return 1
 }
 
 net_ok() {
@@ -367,17 +409,16 @@ fi
           # 走 console 会触发 "BUG: scheduling while atomic"。这里临时把 loglevel 压到 4,
           # 把这条 level-4 打印堵在门外, up/down 一完立刻恢复到 6(保住 init 日志)。
           echo 4 > /proc/sys/kernel/printk 2>/dev/null
+          killall udhcpc 2>/dev/null
           ifconfig $IFACE down 2>/dev/null
           [ "$M" != "none" ] && ifconfig $IFACE hw ether $M 2>/dev/null
           ifconfig $IFACE up 2>/dev/null
-          echo 6 > /proc/sys/kernel/printk 2>/dev/null
+          echo 4 > /proc/sys/kernel/printk 2>/dev/null
           [ "$M" != "none" ] && log "eth0 mac -> $M"
           sleep 2
+          IP=""
           for t in 1 2 3 4 5; do
-              udhcpc -i $IFACE -q -n -t 4 -T 3 -s /etc/udhcpc.script >/dev/null 2>&1
-              IP=$(ip -4 addr show $IFACE 2>/dev/null | grep -o 'inet [0-9.]*' | head -1 | cut -d' ' -f2)
-              [ -z "$IP" ] && IP=$(ifconfig $IFACE 2>/dev/null | grep -o 'inet addr:[0-9.]*' | cut -d: -f2)
-              [ -n "$IP" ] && break
+              if dhcp_start 20; then IP=$(eth0_ip); break; fi
               sleep 2
           done
           if [ -z "$IP" ]; then log "no dhcp with mac=$M"; continue; fi
@@ -394,7 +435,7 @@ fi
           OK=""
           # 云端地址：与编译 s1agent 时的 -DCLOUD_HOST 保持一致，可从 /etc/cloud-host 覆盖
           CH=$(cat /etc/cloud-host 2>/dev/null)
-          [ -n "$CH" ] && nc -w 3 "$CH" 443 </dev/null >/dev/null 2>&1 && OK=1
+          [ -n "$CH" ] && nc -w 3 "$CH" 9443 </dev/null >/dev/null 2>&1 && OK=1
           [ -z "$OK" ] && ping -c 2 -W 3 223.5.5.5 >/dev/null 2>&1 && OK=1
           if [ -n "$OK" ]; then
               log "UPLINK OK (mac=$M ip=$IP)"
@@ -476,9 +517,8 @@ fi
     if [ "$RESTARTS" -ge 3 ]; then
         RESTARTS=0
         logw "wdog: 3 restarts failed, re-acquire DHCP on eth0"
-        udhcpc -i eth0 -q -n -t 4 -T 3 -s /etc/udhcpc.script >/dev/null 2>&1
-        if ifconfig eth0 2>/dev/null | grep -q 'inet addr'; then
-            log "wdog: eth0 got ip after redial"
+        if dhcp_start 25; then
+            log "wdog: eth0 got ip after redial ($(eth0_ip)), renew daemon running"
         else
             loge "wdog: eth0 STILL no ip after redial"
         fi
@@ -544,7 +584,7 @@ fi
             echo 4 > /proc/sys/kernel/printk 2>/dev/null
             ifconfig wlan0 down 2>/dev/null; sleep 1; ifconfig wlan0 up 2>/dev/null
             ifconfig wlan0 192.168.4.1 netmask 255.255.255.0 2>/dev/null
-            echo 6 > /proc/sys/kernel/printk 2>/dev/null
+            echo 4 > /proc/sys/kernel/printk 2>/dev/null
             ( exec /tmp/bin/hostapd /etc/hostapd.conf >> /tmp/hapd.log 2>&1 ) & echo $! > /tmp/hostapd.pid
             sleep 4
             WIP=0
@@ -560,6 +600,11 @@ fi
         logw "ap: udhcpd gone, restarting"
         [ -f /tmp/udhcpd.leases ] || touch /tmp/udhcpd.leases
         ( exec udhcpd -f /etc/udhcpd.conf >> /tmp/udhcpd.log 2>&1 ) & echo $! > /tmp/udhcpd.pid
+    fi
+    # 上行 DHCP 续租守护: 有 IP 但 udhcpc 进程没了(续租链断了) -> 重新拉起
+    if [ -n "$(eth0_ip)" ] && ! udhcpc_alive; then
+        logw "dhcp: renew daemon gone, restarting udhcpc"
+        udhcpc -i $IFACE -n -t 4 -T 3 -s /etc/udhcpc.script </dev/null >/dev/null 2>&1 &
     fi
     # 运维壳 2325
     if ! pid_alive /tmp/shell.pid; then

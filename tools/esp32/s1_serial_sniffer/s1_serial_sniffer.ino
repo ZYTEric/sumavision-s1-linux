@@ -54,7 +54,7 @@
 
 #define AP_SSID         "S1Sniffer"
 #define AP_PASS         ""           // >=8 位；想开放就改成 ""
-#define AP_CHANNEL      1                      // 避开盒子热点所在信道
+#define AP_CHANNEL      11                     // 盒子热点 S1-Linux 实测在信道 6，必须错开，否则两个 AP 互相压制
 #define AP_IP_STR       "192.168.44.1"         // 别用 192.168.4.1，那是盒子的
 
 // 可选：让 ESP 同时加入盒子的开放热点（S1-Linux），这样在盒子正常时
@@ -62,7 +62,7 @@
 #define STA_SSID        ""
 #define STA_PASS        ""
 
-#define WIFI_TX_POWER   WIFI_POWER_8_5dBm      // 供电吃紧就换 WIFI_POWER_2dBm
+#define WIFI_TX_POWER   WIFI_POWER_19_5dBm     // 现在 ESP 由 USB 独立供电，不再靠盒子 3.3V，可以用满功率
 
 #define SILENCE_MS          60000UL            // 超过这么久没字节 -> 判定静默
 #define MAX_BOOTS           8                  // 最多记几次启动
@@ -71,6 +71,31 @@
 #define SNAPSHOT_BYTES      (32u * 1024u)      // 每次落最后 32KB
 #define ALLOW_TX            1                  // 1 = 允许 /tx 往盒子敲命令
 #define MIRROR_USB          1                  // 1 = 同时打到 USB 串口
+
+// ---------------- 带外看门狗（继电器） ----------------
+// 【当前状态：暂停 / RELAY_ENABLE=0】
+// 用户决定不引入面包板和额外布线，ESP32 只做纯辅助调试（串口黑匣子），
+// 不承担任何对盒子的动作。RELAY_ENABLE=0 时整套状态机短路，GPIO4 不输出任何东西，
+// 只保留 /wd 端点显示 relay_enable=false，方便以后想接时一眼看出没启用。
+//
+// 若以后恢复：硬件为 1 路 5V 光耦隔离继电器模块，高电平触发，负载侧走 **常闭 NC**：
+//   DC5V+ -> COM ，NC -> 盒子 5V 输入 ，DC5V- 直连
+// "不吸合 = 盒子有电"，只有 ESP 主动吸合才断电。失效安全：
+// ESP 崩溃/复位/USB 被拔时 GPIO 复位为高阻，靠 10k 下拉到 GND，继电器释放，盒子照常供电。
+// 控制侧：VCC->ESP 5V(VBUS)  GND->ESP GND  IN->GPIO4（IN 与 GND 间 10k 下拉）
+// 接好后把下面两个宏改成 1 重新烧录即可，其余逻辑不用动。
+#define RELAY_ENABLE        0                  // 1 = 启用继电器看门狗；0 = 纯观测，不动盒子
+#define PROBE_ENABLE        0                  // 1 = 主动发探针探测 shell；0 = 完全被动监听
+#define RELAY_PIN           4
+#define RELAY_ACTIVE_HIGH   1                  // 1 = 高电平吸合（光耦模块常见默认）
+#define POWER_OFF_MS        5000UL             // 断电保持时长
+#define BOOT_WAIT_MS        300000UL           // 上电后等 "boot complete" 的窗口
+#define BOOT_PROBE_AT_MS    45000UL            // 窗口内先探一次，覆盖"ESP 上电晚于盒子"
+#define PROBE_PERIOD_MS     300000UL           // 健康模式探针间隔
+#define PROBE_TIMEOUT_MS    12000UL            // 单次探针等回显上限
+#define PROBE_FAIL_MAX      4                  // 连续几次探针失败才断电
+#define BOOT_FAIL_MAX       3                  // 连续几次启动失败就放弃自动重启
+#define PROBE_TOKEN         "S1WDOK"           // 探针标记，必须出现 2 次（命令回显+执行输出）
 
 // ==================================================================
 
@@ -104,6 +129,23 @@ static uint32_t  gLastBootMs = 0;
 
 static uint64_t  gLastSnapTotal = 0;
 
+// ---------------------------- 看门狗状态 ----------------------------
+
+enum WdState { WD_BOOTWAIT, WD_HEALTHY, WD_GIVENUP };
+
+static WdState   gWd          = WD_BOOTWAIT;
+static uint32_t  gWdSince     = 0;      // 进入当前状态的时刻
+static uint32_t  gLastProbeMs = 0;      // 上次发起探针的时刻
+static uint32_t  gProbeSentMs = 0;      // 非 0 = 有探针在等回显
+static uint32_t  gLastRespMs  = 0;      // 最近一次收到盒子字节的时
+static uint8_t   gProbeFails  = 0;
+static uint8_t   gBootFails   = 0;
+static bool      gSawBootDone = false;  // 看到 "boot complete"
+static uint8_t   gProbeHits   = 0;      // 本窗口内 PROBE_TOKEN 出现的行数
+static uint32_t  gPowerOffAt  = 0;      // 非 0 = 正在断电，到点恢复
+static bool      gManualOff   = false;  // 人工强制断电（/power?on=0）
+static uint32_t  gWdCycleCnt  = 0;      // 累计自动断电次数
+
 WebServer server(80);
 
 // ---------------------------- 环形缓冲 ----------------------------
@@ -123,8 +165,15 @@ static void ringPut(uint8_t b, uint32_t nowMs, bool fromBox) {
   if (b == '\n') gLines++;
   if (fromBox) {
     gLastBoxMs = nowMs;
+    gLastRespMs = nowMs;
     gSecBytes++;
-    if (b == '\n') { gLine[gLineLen] = 0; gLineReady = true; gLineLen = 0; }
+    if (b == '\n') {
+      gLine[gLineLen] = 0;
+      // 探针标记计数：正常 shell 会回显 "echo S1WDOK" 再输出 "S1WDOK"，共 2 行
+      if (gProbeSentMs && strstr(gLine, PROBE_TOKEN)) gProbeHits++;
+      gLineReady = true;
+      gLineLen = 0;
+    }
     else if (gLineLen < sizeof(gLine) - 1) gLine[gLineLen++] = (char)b;
   }
 }
@@ -184,6 +233,10 @@ static void checkBootMarkers() {
   if (strstr(gLine, "U-Boot 20") || strstr(gLine, "U-Boot 201"))  markBoot("u-boot", now);
   else if (strstr(gLine, "Linux version"))                        markBoot("kernel", now);
   else if (strstr(gLine, "Starting kernel"))                      markBoot("kexec/kernel", now);
+
+  // init 跑到底会打 "s1-init: boot complete, handing console to shell"，
+  // 之后 console 交给 /bin/sh -i，探针才有意义。这是"启动成功"的唯一硬证据。
+  if (strstr(gLine, "boot complete")) gSawBootDone = true;
 }
 
 // ---------------------------- 落盘快照 ----------------------------
@@ -275,6 +328,155 @@ static void housekeeping() {
 #endif
 }
 
+// ---------------------------- 带外看门狗 ----------------------------
+
+static inline void relayEngage(bool engage) {
+#if RELAY_ACTIVE_HIGH
+  digitalWrite(RELAY_PIN, engage ? HIGH : LOW);
+#else
+  digitalWrite(RELAY_PIN, engage ? LOW : HIGH);
+#endif
+}
+
+static inline bool relayIsEngaged() {
+#if RELAY_ACTIVE_HIGH
+  return digitalRead(RELAY_PIN) == HIGH;
+#else
+  return digitalRead(RELAY_PIN) == LOW;
+#endif
+}
+
+// 触点接的是 NC：不吸合 = 通电。所以"要盒子有电"就是"不吸合"
+static void setBoxPower(bool on) { relayEngage(!on); }
+static bool boxPowered()         { return !relayIsEngaged(); }
+
+static void enterBootWait() {
+  gWd          = WD_BOOTWAIT;
+  gWdSince     = millis();
+  gSawBootDone = false;
+  gProbeSentMs = 0;
+  gProbeHits   = 0;
+  gProbeFails  = 0;
+  gLastProbeMs = 0;
+  gLastRespMs  = millis();
+}
+
+static void startPowerCycle(const char* why) {
+  if (gPowerOffAt || gManualOff) return;
+  gWdCycleCnt++;
+  char m[160];
+  snprintf(m, sizeof(m),
+           "\n##### WATCHDOG: %s -> power off %lu s (cycle #%lu) #####\n",
+           why, (unsigned long)(POWER_OFF_MS / 1000UL), (unsigned long)gWdCycleCnt);
+  writeStr(m, millis());
+  Serial.printf("[wd] cycle #%lu: %s\n", (unsigned long)gWdCycleCnt, why);
+  setBoxPower(false);
+  gPowerOffAt = millis() + POWER_OFF_MS;
+  gProbeSentMs = 0;
+  gProbeHits = 0;
+  snapshotToFlash("wd-cycle");     // 断电前把现场落盘，掉电也不丢
+}
+
+static void sendProbe() {
+#if !PROBE_ENABLE
+  return;
+#endif
+  Serial1.print("\r");             // 先把可能残留的半行敲完，让提示符出来
+  delay(80);
+  Serial1.print("echo " PROBE_TOKEN "\r");
+  gProbeSentMs = millis() ? millis() : 1;
+  gProbeHits   = 0;
+  Serial.println("[wd] probe sent");
+}
+
+// 判据说明：正常启动完成后 init 把 console 交给 /bin/sh -i，发下去的命令会被
+// 回显一遍再执行一遍，所以 "S1WDOK" 必然出现至少两次。只出现一次说明 tty 还活着、
+// 但没有进程在读（典型就是 init 卡在某个写操作上），这种情况一律按失败处理。
+static void wdTick() {
+  // RELAY_ENABLE=0（当前）：ESP32 纯被动监听，不做任何探测、不动盒子供电。
+  // 状态机整体短路，/wd 只显示 "disabled"。
+#if !RELAY_ENABLE
+  return;
+#endif
+
+  uint32_t now = millis();
+
+  if (gManualOff) {                       // 人工强制断电，不自动恢复
+    if (boxPowered()) setBoxPower(false);
+    return;
+  }
+
+  if (gPowerOffAt) {                      // 正在断电
+    if ((int32_t)(now - gPowerOffAt) >= 0) {
+      gPowerOffAt = 0;
+      setBoxPower(true);
+      Serial.println("[wd] power restored");
+      enterBootWait();
+    }
+    return;
+  }
+
+  if (gWd == WD_GIVENUP) return;
+
+  // ---------- 等启动完成 ----------
+  if (gWd == WD_BOOTWAIT) {
+    if (gSawBootDone) {
+      gWd = WD_HEALTHY; gWdSince = now;
+      gBootFails = 0; gProbeFails = 0; gProbeSentMs = 0; gLastProbeMs = now;
+      Serial.println("[wd] healthy (boot complete)");
+      return;
+    }
+    // ESP 可能比盒子晚通电很久，先在窗口内探一次 shell，探通就直接进健康态
+    if (!gProbeSentMs && (int32_t)(now - gWdSince) >= (int32_t)BOOT_PROBE_AT_MS) sendProbe();
+    if (gProbeSentMs) {
+      if (gProbeHits >= 2) {
+        gProbeSentMs = 0;
+        gWd = WD_HEALTHY; gWdSince = now;
+        gBootFails = 0; gProbeFails = 0; gLastProbeMs = now;
+        Serial.println("[wd] healthy (probe answered)");
+        return;
+      }
+      if ((int32_t)(now - gProbeSentMs) >= (int32_t)PROBE_TIMEOUT_MS) gProbeSentMs = 0;
+    }
+    if ((int32_t)(now - gWdSince) >= (int32_t)BOOT_WAIT_MS) {
+      gBootFails++;
+      Serial.printf("[wd] boot timeout, fails=%u/%u\n", gBootFails, BOOT_FAIL_MAX);
+      if (gBootFails >= BOOT_FAIL_MAX) {
+        gWd = WD_GIVENUP;
+        writeStr("\n##### WATCHDOG: gave up after 3 failed boots #####\n", now);
+        Serial.println("[wd] GIVEN UP");
+        snapshotToFlash("wd-giveup");
+      } else {
+        startPowerCycle("boot timeout");
+      }
+    }
+    return;
+  }
+
+  // ---------- 健康模式：定时探针 ----------
+  if (gProbeSentMs) {
+    if (gProbeHits >= 2) {
+      gProbeSentMs = 0;
+      gProbeFails = 0;
+      Serial.println("[wd] probe ok");
+    } else if ((int32_t)(now - gProbeSentMs) >= (int32_t)PROBE_TIMEOUT_MS) {
+      gProbeSentMs = 0;
+      gProbeFails++;
+      Serial.printf("[wd] probe timeout, fails=%u/%u\n", gProbeFails, PROBE_FAIL_MAX);
+      if (gProbeFails >= PROBE_FAIL_MAX) {
+        gProbeFails = 0;
+        startPowerCycle("probe timeout x4");
+      }
+    }
+    return;
+  }
+
+  if ((int32_t)(now - gLastProbeMs) >= (int32_t)PROBE_PERIOD_MS) {
+    gLastProbeMs = now;
+    sendProbe();
+  }
+}
+
 static uint32_t rateBps() {
   uint32_t sum = 0;
   for (int i = 0; i < 60; i++) sum += gRate[i];
@@ -321,6 +523,7 @@ a,button{color:#8cf;background:#1b1b1b;border:1px solid #333;border-radius:4px;p
 <div id="h"><div id="s">loading…</div>
 <div style="margin-top:6px"><a href="/raw?dl=1">下载全部</a>
 <a href="/boots" target="_blank">启动记录</a>
+<a href="/wd" target="_blank">状态</a>
 <button onclick="fetch('/clear').then(()=>location.reload())">清空</button></div></div>
 <pre id="log"></pre>
 <script>
@@ -328,12 +531,17 @@ let last=0;
 async function tick(){
   try{
     const st=await (await fetch('/status')).json();
+    let w={};
+    try{ w=await (await fetch('/wd')).json(); }catch(e){}
     document.getElementById('s').innerHTML=
       'uptime '+st.uptime_s+'s  bytes '+st.total+'  lines '+st.lines+
       '  rate '+st.rate_bps+'B/s  last '+st.last_age_ms+'ms ago'+
       (st.silent?'  <span class="bad">SILENT</span>':'')+
       '\nreset '+st.reset+'  heap '+st.heap+'  psram '+st.psram+'  sta '+st.clients+
-      '  boots '+st.boots+'  ip '+st.ip;
+      '  boots '+st.boots+'  ip '+st.ip+
+      '\nwd '+(w.state||'?')+'  power '+(w.powered?'ON':'<span class="bad">OFF</span>')+
+      '  cycles '+(w.cycles??'-')+'  bfail '+(w.boot_fails??'-')+'  pfail '+(w.probe_fails??'-')+
+      (w.manual_off?'  <span class="bad">MANUAL OFF</span>':'');
     const r=await fetch('/tail?n=260');
     document.getElementById('log').textContent=await r.text();
   }catch(e){}
@@ -484,18 +692,111 @@ static void handleTx() {
 #endif
 }
 
+static const char* wdStateName() {
+#if !RELAY_ENABLE
+  return "disabled";
+#else
+  switch (gWd) {
+    case WD_BOOTWAIT: return "bootwait";
+    case WD_HEALTHY:  return "healthy";
+    case WD_GIVENUP:  return "givenup";
+  }
+  return "unknown";
+#endif
+}
+
+static void handleWd() {
+  String j = "{";
+  j += "\"relay_enable\":";
+  j += RELAY_ENABLE ? "true" : "false";
+  j += ",\"probe_enable\":";
+  j += PROBE_ENABLE ? "true" : "false";
+  j += ",\"state\":\"" + String(wdStateName()) + "\"";
+  j += ",\"relay_pin\":" + String(RELAY_PIN);
+  j += ",\"powered\":";
+  j += boxPowered() ? "true" : "false";
+  j += ",\"manual_off\":";
+  j += gManualOff ? "true" : "false";
+  j += ",\"cycles\":" + String(gWdCycleCnt);
+  j += ",\"boot_fails\":" + String(gBootFails);
+  j += ",\"probe_fails\":" + String(gProbeFails);
+  j += ",\"probe_hits\":" + String(gProbeHits);
+  j += ",\"probe_pending\":";
+  j += gProbeSentMs ? "true" : "false";
+  j += ",\"state_age_ms\":" + String((unsigned long)(millis() - gWdSince));
+  j += ",\"last_resp_age_ms\":" + String(gLastRespMs ? (unsigned long)(millis() - gLastRespMs) : 0);
+  j += ",\"boot_complete_seen\":";
+  j += gSawBootDone ? "true" : "false";
+  j += "}";
+  server.sendHeader("Cache-Control", "no-store");
+  server.send(200, "application/json", j);
+}
+
+static void handlePower() {
+#if !RELAY_ENABLE
+  server.send(503, "text/plain", "relay disabled (RELAY_ENABLE=0), nothing to switch");
+  return;
+#else
+  if (!server.hasArg("on")) {
+    server.sendHeader("Cache-Control", "no-store");
+    server.send(200, "text/plain", boxPowered() ? "on" : "off");
+    return;
+  }
+  bool on = (server.arg("on") != "0");
+  gManualOff  = !on;
+  gPowerOffAt = 0;
+  setBoxPower(on);
+  gProbeSentMs = 0;
+  gProbeHits = 0;
+  if (on) enterBootWait();
+  server.send(200, "text/plain", on ? "power on" : "power off (manual hold)");
+#endif
+}
+
+static void handleCycle() {
+#if !RELAY_ENABLE
+  server.send(503, "text/plain", "relay disabled (RELAY_ENABLE=0), nothing to cycle");
+  return;
+#else
+  unsigned long secs = POWER_OFF_MS / 1000UL;
+  if (server.hasArg("s")) {
+    long v = server.arg("s").toInt();
+    if (v > 0 && v <= 120) secs = (unsigned long)v;
+  }
+  gManualOff  = false;
+  setBoxPower(false);
+  gPowerOffAt = millis() + secs * 1000UL;
+  gProbeSentMs = 0;
+  gProbeHits = 0;
+  gWdCycleCnt++;
+  char m[128];
+  snprintf(m, sizeof(m), "\n##### MANUAL: /cycle off %lu s #####\n", secs);
+  writeStr(m, millis());
+  snapshotToFlash("manual-cycle");
+  server.send(200, "text/plain", "cycling " + String(secs) + "s");
+#endif
+}
+
 static void handleNotFound() { server.send(404, "text/plain", "404"); }
 
 // ---------------------------- 初始化 ----------------------------
 
 static void setupWifi() {
   WiFi.persistent(false);
+  WiFi.disconnect(true);              // 清掉可能残留的 STA 配置，避免模式冲突
+  delay(50);
+
   if (strlen(STA_SSID)) {
     WiFi.mode(WIFI_AP_STA);
     WiFi.begin(STA_SSID, STA_PASS);
   } else {
     WiFi.mode(WIFI_AP);
   }
+  delay(100);
+  Serial.printf("[wifi] mode=%d\n", (int)WiFi.getMode());
+
+  WiFi.setTxPower(WIFI_TX_POWER);     // 必须在 mode 之后、softAP 之前
+  delay(50);
 
   IPAddress ip, gw, mask;
   ip.fromString(AP_IP_STR);
@@ -503,14 +804,27 @@ static void setupWifi() {
   mask.fromString("255.255.255.0");
   WiFi.softAPConfig(ip, gw, mask);
 
-  if (strlen(AP_PASS)) WiFi.softAP(AP_SSID, AP_PASS, AP_CHANNEL, 0, 4);
-  else                 WiFi.softAP(AP_SSID, nullptr, AP_CHANNEL, 0, 4);
-
-  WiFi.setTxPower(WIFI_TX_POWER);     // 关键：压低发射功率，保护盒子的 3.3V
+  bool ok = strlen(AP_PASS)
+      ? WiFi.softAP(AP_SSID, AP_PASS, AP_CHANNEL, 0, 4)
+      : WiFi.softAP(AP_SSID, nullptr, AP_CHANNEL, 0, 4);
+  delay(200);                         // 给射频一点时间把 beacon 发出去
+  Serial.printf("[wifi] softAP=%d ssid=%s ch=%d ip=%s mac=%s stations=%d\n",
+                (int)ok, AP_SSID, AP_CHANNEL,
+                WiFi.softAPIP().toString().c_str(),
+                WiFi.softAPmacAddress().c_str(),
+                (int)WiFi.softAPgetStationNum());
   MDNS.begin("s1sniffer");
 }
 
 void setup() {
+  // 继电器第一个初始化：上电默认"不吸合" = NC 闭合 = 盒子保持供电。
+  // 这样 ESP 自身复位/崩在 boot 阶段也不会把盒子断电。
+  // RELAY_ENABLE=0 时连 pinMode 都不做，GPIO4 保持高阻，绝不干预板上任何东西。
+#if RELAY_ENABLE
+  pinMode(RELAY_PIN, OUTPUT);
+  relayEngage(false);
+#endif
+
   Serial.begin(115200);
   delay(50);
 
@@ -531,7 +845,9 @@ void setup() {
   }
 
 #if SNAPSHOT_ENABLE
-  LittleFS.begin(true);
+  bool fsok = LittleFS.begin(true);
+  Serial.printf("[s1sniffer] littlefs=%d total=%u used=%u\n",
+                (int)fsok, (unsigned)LittleFS.totalBytes(), (unsigned)LittleFS.usedBytes());
 #endif
 
   Serial1.setRxBufferSize(8192);
@@ -547,19 +863,35 @@ void setup() {
   server.on("/boot",   handleBoot);
   server.on("/clear",  handleClear);
   server.on("/tx",     handleTx);
+  server.on("/wd",     handleWd);
+  server.on("/power",  handlePower);
+  server.on("/cycle",  handleCycle);
   server.onNotFound(handleNotFound);
   server.begin();
 
-  gLastBoxMs = millis();
-  gRateTickMs = millis();
+  gLastBoxMs   = millis();
+  gRateTickMs  = millis();
+  gLastRespMs  = millis();
+  gWdSince     = millis();
+  gWd          = WD_BOOTWAIT;
+  gSawBootDone = false;
 
-  Serial.printf("\n[s1sniffer] cap=%u bytes, ap=%s ip=%s\n",
-                (unsigned)gCap, AP_SSID, WiFi.softAPIP().toString().c_str());
+  Serial.printf("\n[s1sniffer] cap=%u bytes, ap=%s ip=%s ch=%d\n",
+                (unsigned)gCap, AP_SSID, WiFi.softAPIP().toString().c_str(), AP_CHANNEL);
+#if RELAY_ENABLE
+  Serial.printf("[s1sniffer] relay gpio=%d engaged=%d box_power=%d\n",
+                RELAY_PIN, (int)relayIsEngaged(), (int)boxPowered());
+  Serial.println("[s1sniffer] wd: boot window 300s | probe 300s | 4 misses -> 5s cycle | 3 boot fails -> give up");
+#else
+  Serial.println("[s1sniffer] relay/watchdog: DISABLED - passive sniffer only, gpio4 untouched");
+#endif
+  Serial.println("[s1sniffer] endpoints: / /status /tail /raw /boots /boot /clear /tx /wd");
 }
 
 void loop() {
   pumpUart();
   housekeeping();
+  wdTick();
   server.handleClient();
   delay(1);
 }

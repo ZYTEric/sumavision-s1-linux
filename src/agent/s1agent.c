@@ -66,7 +66,7 @@
 #define CLOUD_HOST "203.0.113.10"
 #endif
 #ifndef CLOUD_PORT
-#define CLOUD_PORT 443
+#define CLOUD_PORT 9443   /* v43: relay 已让出 443 给 nginx，盒子改连 9443 */
 #endif
 #ifndef WORKERS
 #define WORKERS 16

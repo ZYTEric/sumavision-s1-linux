@@ -13,7 +13,7 @@
 | GND | GND | 必须共地，线尽量短 |
 | TX | GPIO17 | 只收；串一个 1kΩ 更保险 |
 | 3.3V | 3V3 | 供电，见下一节 |
-| RX | GPIO18 | 可选，默认不接（固件里 `ALLOW_TX 0`） |
+| RX | GPIO18 | 可选；`ALLOW_TX=1` 时用于 `/tx` 与云端 `s1esp` 命令 |
 
 只接前两根（GND + 盒子 TX）也能看到全部日志；接 3.3V 是为了省掉一根电源线。
 
@@ -74,6 +74,41 @@ ESPmDNS），不需要装任何第三方库。
 | 串口静默、ESP 也重启了（`reset:"brownout"`） | 整条 3.3V 被拉掉，供电问题 |
 
 最后一条尤其有用：ESP 的 `reset` 字段是 brownout，就说明不是盒子软件崩，是电掉了。
+
+## 云端回传（MQTT，2026-12-18 起）
+
+测试工位上盒子每天 6:00–23:00 上电、人不在现场，所以让 ESP32 兼职一条远程通道：
+ESP32 以 STA 身份连测试 WiFi（光猫全天供电，自动重连），联网后连 VPS 的 mosquitto，
+**上行推串口日志、下行收远程串口命令**。热点 `S1Sniffer` 与网页端点照旧，互不影响。
+
+- 凭据不在仓库里：`src/secrets.h`（已在 `.gitignore`）定义 `STA_SSID / STA_PASS /
+  MQTT_USER / MQTT_PASS`；没有这个文件也能编译（只是云端功能空转，`/cloud` 显示未配置）。
+- 协议：手写最小 MQTT 3.1.1，QoS0，keepalive 60s（25s 发 PINGREQ），断线 5→10→20→30s 退避重连。
+- 主题：`s1/esp32/log`（ESP32 → 云，串口原始字节，按行切块 ≤900B，启动/上线/静默等标记行也走这里）；
+  `s1/esp32/cmd`（云 → ESP32，负载直接写进盒子串口，末尾自动补 `\n`）。
+
+### VPS 侧（一次性，已部署）
+
+| 位置 | 作用 |
+|---|---|
+| `/etc/s1/esp32.env` | `S1ESP_USER=s1esp` / `S1ESP_PASS=<随机口令>`（640 root:user） |
+| mosquitto 用户 `s1esp` | `mosquitto_passwd -b /etc/mosquitto/passwd s1esp <口令>`，监听 1883 |
+| `s1esp-log.service` | `stdbuf -oL mosquitto_sub -t s1/esp32/log -F %p -N` → 追加写入 `/var/log/s1/esp32.log` |
+| `/usr/local/bin/s1esp` | `s1esp '<命令>'` → `mosquitto_pub -t s1/esp32/cmd`（需 sudo 或可读 env） |
+
+### 日常用法
+
+```sh
+# 在 VPS 上发一条串口命令给盒子（等价于之前的 /tx）
+sudo s1esp 'cat /tmp/s1.log | tail -30'
+sudo s1esp 'ifconfig eth0'
+
+# 看 ESP32 回传的串口日志
+tail -n 200 /var/log/s1/esp32.log
+```
+
+ESP32 侧状态可查 `http://192.168.44.1/cloud`：
+`{"wifi_connected":true,"sta_ip":"...","rssi":-30,"mqtt":true,"sent":..,"total":..,"cmds":..}`。
 
 ## 已知边界
 

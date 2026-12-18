@@ -363,3 +363,11 @@ addrconf_rs_timer (软中断) → printk → vt_console_print → fbcon 光标
 |---|---|---|---|
 | v43 | 6,047,488 | `A1D7354F38D70B5784E01C365A4B479E` | 让出 443 改连 9443 + DHCP 续租 |
 | **v44** | **6,047,592** | **`515ac96400e233ff1be03367713f0108`** | 探测硬超时 + dhcp 重拨清旧址 |
+
+**同日晚补充**：
+- v44 已写入 SD 卡 `F:\uImage_recovery`（md5 回读 `515AC96400E233FF1BE03367713F0108`），v43 留在 `F:\bak\uImage_recovery.v43`。
+- ESP32 固件新增云端回传（`tools/esp32/s1_serial_sniffer`，凭据放 gitignore 的 `src/secrets.h`）：
+  STA 自动连测试 WiFi，经 VPS mosquitto 1883 推串口日志到 `s1/esp32/log`
+  （VPS 上 `s1esp-log.service` 落盘 `/var/log/s1/esp32.log`），
+  订阅 `s1/esp32/cmd` 把 `sudo s1esp '<命令>'` 发来的文本写进盒子串口。
+  实测：STA 拿到 192.168.1.100、MQTT online、`cmds:1`、日志落盘成功。

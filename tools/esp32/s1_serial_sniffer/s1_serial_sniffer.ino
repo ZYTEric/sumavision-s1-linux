@@ -37,11 +37,30 @@
  */
 
 #include <WiFi.h>
+#include <WiFiClient.h>
 #include <WebServer.h>
 #include <ESPmDNS.h>
 #include <LittleFS.h>
 #include <esp_system.h>
 #include <esp_heap_caps.h>
+
+// 本地凭据放 src/secrets.h（已 gitignore，开源仓库不含真密码）
+// 里面定义了 STA_SSID / STA_PASS / MQTT_USER / MQTT_PASS
+#if __has_include("secrets.h")
+#include "secrets.h"
+#endif
+#ifndef STA_SSID
+#define STA_SSID ""
+#endif
+#ifndef STA_PASS
+#define STA_PASS ""
+#endif
+#ifndef MQTT_USER
+#define MQTT_USER "s1esp"
+#endif
+#ifndef MQTT_PASS
+#define MQTT_PASS ""
+#endif
 
 // ============================ 用户配置 ============================
 
@@ -57,10 +76,17 @@
 #define AP_CHANNEL      11                     // 盒子热点 S1-Linux 实测在信道 6，必须错开，否则两个 AP 互相压制
 #define AP_IP_STR       "192.168.44.1"         // 别用 192.168.4.1，那是盒子的
 
-// 可选：让 ESP 同时加入盒子的开放热点（S1-Linux），这样在盒子正常时
-// 从盒子网络也能看日志。盒子挂死时这条没用，主线还是自己的 AP。
-#define STA_SSID        ""
-#define STA_PASS        ""
+// 可选：让 ESP 同时加入测试 WiFi（"YourWiFiSSID"，光猫全天供电），
+// 联网后通过 MQTT 把串口日志回传到云服务器，并接收远程发来的串口命令。
+// SSID/密码在 src/secrets.h 里，不入库。
+#define CLOUD_ENABLE        1
+#define MQTT_HOST           "203.0.113.10"
+#define MQTT_PORT           1883
+#define MQTT_TOPIC_LOG      "s1/esp32/log"
+#define MQTT_TOPIC_CMD      "s1/esp32/cmd"
+#define MQTT_KEEPALIVE_S    60
+#define CLOUD_LOG_CHUNK     900          // 每次 MQTT 发布的最大字节数
+#define CLOUD_WIFI_RETRY_MS 10000UL      // STA 掉线后重试间隔
 
 #define WIFI_TX_POWER   WIFI_POWER_19_5dBm     // 现在 ESP 由 USB 独立供电，不再靠盒子 3.3V，可以用满功率
 
@@ -779,6 +805,260 @@ static void handleCycle() {
 
 static void handleNotFound() { server.send(404, "text/plain", "404"); }
 
+// ---------------------------- 云端回传 (MQTT) ----------------------------
+// ESP32 以 STA 身份加入测试 WiFi（"YourWiFiSSID"，光猫全天供电），
+// 联网后连 VPS 的 mosquitto(1883)：把盒子串口日志推到 s1/esp32/log（VPS 上由
+// s1esp-log.service 落 /var/log/s1/esp32.log），并订阅 s1/esp32/cmd ——
+// VPS 上执行 `s1esp '命令'` 发来的负载直接写进盒子串口。手写最小 MQTT 3.1.1 (QoS0)。
+#if CLOUD_ENABLE
+static WiFiClient gMq;
+static bool     gMqUp          = false;
+static uint32_t gMqLastTry     = 0;
+static uint32_t gMqLastPing    = 0;
+static uint32_t gMqBackoff     = 5000;
+static uint32_t gWifiLastTry   = 0;
+static uint32_t gCloudLastMeta = 0;
+static uint64_t gCloudSent     = 0;        // 已回传到云端的绝对偏移
+static char     gStaIp[20]     = "-";
+static int      gStaRssi       = 0;
+static uint32_t gMqCmdCnt      = 0;        // 收到多少条远程串口命令（调试/自测用）
+static uint8_t  gMqTx[CLOUD_LOG_CHUNK];
+static uint8_t  gMqRx[1024];
+
+static size_t mqVarint(uint8_t* p, size_t len) {
+  size_t i = 0;
+  do { uint8_t b = (uint8_t)(len % 128); len /= 128; if (len) b |= 0x80; p[i++] = b; } while (len);
+  return i;
+}
+
+static bool mqReadByte(uint8_t& out, uint32_t toMs) {
+  uint32_t t0 = millis();
+  while (millis() - t0 <= toMs) {
+    if (gMq.available() > 0) {
+      int c = gMq.read();
+      if (c >= 0) { out = (uint8_t)c; return true; }
+    } else if (!gMq.connected()) {
+      return false;
+    }
+    delay(1);
+  }
+  return false;
+}
+
+static bool mqReadExact(uint8_t* buf, size_t n, uint32_t toMs) {
+  uint32_t t0 = millis();
+  size_t got = 0;
+  while (got < n && (millis() - t0) <= toMs) {
+    if (gMq.available() > 0) {
+      int c = gMq.read();
+      if (c >= 0) buf[got++] = (uint8_t)c;
+    } else if (!gMq.connected()) {
+      return false;
+    } else {
+      delay(1);
+    }
+  }
+  return got == n;
+}
+
+static bool mqSendPublish(const char* topic, const uint8_t* data, size_t len) {
+  size_t tl = strlen(topic);
+  size_t rem = 2 + tl + len;
+  uint8_t hdr[6];
+  hdr[0] = 0x30;                            // PUBLISH, QoS0
+  size_t hi = 1 + mqVarint(hdr + 1, rem);
+  uint8_t tb[2] = { (uint8_t)(tl >> 8), (uint8_t)(tl & 0xff) };
+  size_t w = gMq.write(hdr, hi);
+  w += gMq.write(tb, 2);
+  w += gMq.write((const uint8_t*)topic, tl);
+  if (len) w += gMq.write(data, len);
+  return w == hi + rem;
+}
+
+static bool mqSubscribe(const char* topic) {
+  size_t tl = strlen(topic);
+  size_t rem = 2 + 2 + tl + 1;
+  if (2 + 2 + tl + 1 > 64) return false;
+  uint8_t hdr[6];
+  hdr[0] = 0x82;                            // SUBSCRIBE
+  size_t hi = 1 + mqVarint(hdr + 1, rem);
+  uint8_t body[64];
+  body[0] = 0x00; body[1] = 0x01;           // packet id 1
+  body[2] = (uint8_t)(tl >> 8); body[3] = (uint8_t)(tl & 0xff);
+  memcpy(body + 4, topic, tl);
+  body[4 + tl] = 0x00;                      // requested QoS 0
+  size_t w = gMq.write(hdr, hi);
+  w += gMq.write(body, 2 + 2 + tl + 1);
+  return w == hi + rem;
+}
+
+static bool mqConnect() {
+  gMq.stop();
+  if (!gMq.connect(MQTT_HOST, MQTT_PORT, 3000)) return false;
+  gMq.setNoDelay(true);
+
+  char cid[32];
+  uint64_t mac = ESP.getEfuseMac();
+  snprintf(cid, sizeof(cid), "s1esp-%04x%04x", (unsigned)(mac >> 32), (unsigned)mac);
+  size_t cl = strlen(cid), ul = strlen(MQTT_USER), pl = strlen(MQTT_PASS);
+  if (ul > 60 || pl > 60) { gMq.stop(); return false; }
+  size_t rem = 10 + (2 + cl) + (2 + ul) + (2 + pl);
+  uint8_t hdr[6];
+  hdr[0] = 0x10;                            // CONNECT
+  size_t hi = 1 + mqVarint(hdr + 1, rem);
+  uint8_t vh[10] = { 0x00, 0x04, 'M', 'Q', 'T', 'T', 0x04,
+                     0xC2,                   // username + password + clean session
+                     (uint8_t)(MQTT_KEEPALIVE_S >> 8), (uint8_t)(MQTT_KEEPALIVE_S & 0xff) };
+  size_t w = gMq.write(hdr, hi);
+  w += gMq.write(vh, 10);
+  uint8_t lb[2];
+  lb[0] = 0; lb[1] = (uint8_t)cl; w += gMq.write(lb, 2); w += gMq.write((const uint8_t*)cid, cl);
+  lb[0] = 0; lb[1] = (uint8_t)ul; w += gMq.write(lb, 2); w += gMq.write((const uint8_t*)MQTT_USER, ul);
+  lb[0] = 0; lb[1] = (uint8_t)pl; w += gMq.write(lb, 2); w += gMq.write((const uint8_t*)MQTT_PASS, pl);
+  if (w != hi + rem) { gMq.stop(); return false; }
+
+  uint8_t ack[4];
+  if (!mqReadExact(ack, 4, 2000)) { gMq.stop(); return false; }
+  if (ack[0] != 0x20 || ack[3] != 0x00) { gMq.stop(); return false; }
+  return true;
+}
+
+static void mqPoll() {
+  while (gMq.available() > 0) {
+    uint8_t b;
+    if (!mqReadByte(b, 300)) return;
+    uint8_t type = b & 0xF0;
+    size_t rem = 0, mul = 1;
+    while (true) {
+      if (!mqReadByte(b, 300)) { gMq.stop(); gMqUp = false; return; }
+      rem += (size_t)(b & 0x7F) * mul;
+      if (!(b & 0x80)) break;
+      mul *= 128;
+      if (mul > 2097152UL || rem > 65535UL) { gMq.stop(); gMqUp = false; return; }
+    }
+    if (rem > sizeof(gMqRx)) { gMq.stop(); gMqUp = false; return; }
+    if (rem && !mqReadExact(gMqRx, rem, 1000)) { gMq.stop(); gMqUp = false; return; }
+    if (type == 0x30 && rem >= 2) {         // PUBLISH QoS0
+      size_t tl = ((size_t)gMqRx[0] << 8) | gMqRx[1];
+      size_t cl = strlen(MQTT_TOPIC_CMD);
+      if (tl + 2 <= rem && tl == cl && memcmp(gMqRx + 2, MQTT_TOPIC_CMD, tl) == 0) {
+        size_t off = 2 + tl, plen = rem - off;
+        if (plen) {
+          Serial1.write(gMqRx + off, plen);
+          if (gMqRx[rem - 1] != '\n') Serial1.write('\n');
+          gMqCmdCnt++;
+          Serial.printf("[cloud] cmd->uart %u bytes\n", (unsigned)plen);
+        }
+      }
+    }
+  }
+  if (!gMq.connected()) { gMq.stop(); gMqUp = false; }
+}
+
+static void cloudPumpLogs() {
+  if (!gMqUp) return;
+  uint64_t s = availStart();
+  if (gCloudSent < s) gCloudSent = s;       // 环缓冲已覆盖掉的老数据只能跳过
+  if (gCloudSent >= gTotal) return;
+  int budget = 4;                           // 每次 loop 最多发 4 块，别饿死 HTTP 服务
+  while (budget-- > 0 && gCloudSent < gTotal) {
+    size_t avail = (size_t)(gTotal - gCloudSent);
+    size_t want = avail > CLOUD_LOG_CHUNK ? CLOUD_LOG_CHUNK : avail;
+    size_t got = readAt(gCloudSent, gMqTx, want);
+    if (!got) return;
+    size_t sendLen = got;
+    if (avail > want) {                     // 还有后文：尽量截在完整行尾
+      while (sendLen > 0 && gMqTx[sendLen - 1] != '\n') sendLen--;
+      if (sendLen == 0) sendLen = got;      // 单行超长就硬发
+    }
+    if (!mqSendPublish(MQTT_TOPIC_LOG, gMqTx, sendLen)) { gMq.stop(); gMqUp = false; return; }
+    gCloudSent += sendLen;
+  }
+}
+
+static void cloudTick() {
+  uint32_t now = millis();
+  if (!strlen(STA_SSID)) return;
+
+  if (WiFi.status() != WL_CONNECTED) {
+    if (gMqUp) { gMq.stop(); gMqUp = false; }
+    if (now - gWifiLastTry >= CLOUD_WIFI_RETRY_MS || gWifiLastTry == 0) {
+      gWifiLastTry = now;
+      WiFi.begin(STA_SSID, STA_PASS);
+      Serial.println("[cloud] wifi begin/reconnect");
+    }
+    return;
+  }
+
+  IPAddress ip = WiFi.localIP();
+  snprintf(gStaIp, sizeof(gStaIp), "%u.%u.%u.%u", ip[0], ip[1], ip[2], ip[3]);
+  gStaRssi = WiFi.RSSI();
+
+  if (!gMqUp) {
+    if (now - gMqLastTry < gMqBackoff) return;
+    gMqLastTry = now;
+    Serial.printf("[cloud] mqtt connect %s:%d ...\n", MQTT_HOST, MQTT_PORT);
+    if (!mqConnect()) {
+      if (gMqBackoff < 30000UL) gMqBackoff *= 2;
+      Serial.printf("[cloud] mqtt connect fail (backoff %lu ms)\n", (unsigned long)gMqBackoff);
+      return;
+    }
+    gMqUp = true;
+    gMqBackoff = 5000;
+    gMqLastPing = now;
+    gCloudLastMeta = now;
+    mqSubscribe(MQTT_TOPIC_CMD);
+    char m[160];
+    snprintf(m, sizeof(m), "\n### ESP32 uplink online ip=%s rssi=%d total=%llu ###\n",
+             gStaIp, gStaRssi, (unsigned long long)gTotal);
+    mqSendPublish(MQTT_TOPIC_LOG, (const uint8_t*)m, strlen(m));
+    Serial.printf("[cloud] mqtt online ip=%s\n", gStaIp);
+    return;
+  }
+
+  mqPoll();
+  if (!gMqUp) return;
+
+  if (now - gMqLastPing >= 25000UL) {       // keepalive=60s，25s 发一次 PINGREQ
+    gMqLastPing = now;
+    uint8_t p[2] = { 0xC0, 0x00 };
+    gMq.write(p, 2);
+  }
+
+  cloudPumpLogs();
+  if (!gMqUp) return;
+
+  if (now - gCloudLastMeta >= 300000UL) {
+    gCloudLastMeta = now;
+    char m[160];
+    snprintf(m, sizeof(m), "\n[esp] up=%lus ip=%s rssi=%d total=%llu sent=%llu\n",
+             (unsigned long)(now / 1000UL), gStaIp, gStaRssi,
+             (unsigned long long)gTotal, (unsigned long long)gCloudSent);
+    mqSendPublish(MQTT_TOPIC_LOG, (const uint8_t*)m, strlen(m));
+  }
+}
+#endif
+
+static void handleCloud() {
+  String j = "{";
+  j += "\"enable\":"; j += CLOUD_ENABLE ? "true" : "false";
+  j += ",\"wifi_configured\":"; j += strlen(STA_SSID) ? "true" : "false";
+  j += ",\"wifi_connected\":"; j += (WiFi.status() == WL_CONNECTED) ? "true" : "false";
+#if CLOUD_ENABLE
+  j += ",\"sta_ip\":\"" + String(gStaIp) + "\"";
+  j += ",\"rssi\":" + String(gStaRssi);
+  j += ",\"mqtt\":"; j += gMqUp ? "true" : "false";
+  j += ",\"sent\":" + String((unsigned long long)gCloudSent);
+  j += ",\"total\":" + String((unsigned long long)gTotal);
+  j += ",\"cmds\":" + String(gMqCmdCnt);
+#else
+  j += ",\"sta_ip\":\"-\",\"rssi\":0,\"mqtt\":false,\"sent\":0,\"total\":0,\"cmds\":0";
+#endif
+  j += "}";
+  server.sendHeader("Cache-Control", "no-store");
+  server.send(200, "application/json", j);
+}
+
 // ---------------------------- 初始化 ----------------------------
 
 static void setupWifi() {
@@ -788,6 +1068,7 @@ static void setupWifi() {
 
   if (strlen(STA_SSID)) {
     WiFi.mode(WIFI_AP_STA);
+    WiFi.setAutoReconnect(true);
     WiFi.begin(STA_SSID, STA_PASS);
   } else {
     WiFi.mode(WIFI_AP);
@@ -866,6 +1147,7 @@ void setup() {
   server.on("/wd",     handleWd);
   server.on("/power",  handlePower);
   server.on("/cycle",  handleCycle);
+  server.on("/cloud",  handleCloud);
   server.onNotFound(handleNotFound);
   server.begin();
 
@@ -885,7 +1167,7 @@ void setup() {
 #else
   Serial.println("[s1sniffer] relay/watchdog: DISABLED - passive sniffer only, gpio4 untouched");
 #endif
-  Serial.println("[s1sniffer] endpoints: / /status /tail /raw /boots /boot /clear /tx /wd");
+  Serial.println("[s1sniffer] endpoints: / /status /tail /raw /boots /boot /clear /tx /wd /cloud");
 }
 
 void loop() {
@@ -893,5 +1175,8 @@ void loop() {
   housekeeping();
   wdTick();
   server.handleClient();
+#if CLOUD_ENABLE
+  cloudTick();
+#endif
   delay(1);
 }

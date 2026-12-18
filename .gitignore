@@ -51,3 +51,5 @@ Thumbs.db
 # 原始工作记录不公开（对外只有整理过的 archive/trial-and-error.md）
 archive/records/
 
+
+tools/esp32/s1_serial_sniffer/src/secrets.h

@@ -406,6 +406,7 @@ addrconf_rs_timer (软中断) → printk → vt_console_print → fbcon 光标
 | v44 | 6,047,592 | `515ac96400e233ff1be03367713f0108` | 探测硬超时 + dhcp 重拨清旧址（net_ok 假阳性） |
 | **v45** | **6,047,792** | **`8fb52b3127d8d106d0529c4e290b406b`** | net_ok 改 HTTP 内容校验；cpio init md5 `5c15547a49781582995ef81b6b86362f` |
 
+**正式上架**：2026-12-18 15:56 盒子在正式位置（7×24 供电与网络）上电，bootid `c5093c11`，v45 banner/内核 #59，24 秒内 DHCP `10.40.84.154` + `UPLINK OK`，16/16 入池并持续稳定；不再带 ESP32（串口调试通道随拆除，运行日志经 s1logd 回传云端）。
 **当晚状态**：盒子当时跑着 v44 镜像、SD 卡仍是 v44（无法远程写卡）。为不让当晚再失联，
 经串口在线贴了一个临时守护 `/tmp/authwd2.sh`（与 v45 同判据，落盘 `/tmp`，重启即失效），
 并手工跑 `s1auth` 恢复入池（pool=16）。随后用户把 SD 卡交给本地读到，已写入 `F:\uImage_recovery`（回读 md5 `8FB52B3127D8D106D0529C4E290B406B` 一致，v44 备份为 `F:\bak\uImage_recovery.v44`）；插回盒子上电即跑 v45。

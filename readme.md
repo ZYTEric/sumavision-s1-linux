@@ -408,4 +408,4 @@ addrconf_rs_timer (软中断) → printk → vt_console_print → fbcon 光标
 
 **当晚状态**：盒子当时跑着 v44 镜像、SD 卡仍是 v44（无法远程写卡）。为不让当晚再失联，
 经串口在线贴了一个临时守护 `/tmp/authwd2.sh`（与 v45 同判据，落盘 `/tmp`，重启即失效），
-并手工跑 `s1auth` 恢复入池（pool=16）。下次拿到实物时把 `uImage-v45.img` 写入 SD 卡覆盖。
+并手工跑 `s1auth` 恢复入池（pool=16）。随后用户把 SD 卡交给本地读到，已写入 `F:\uImage_recovery`（回读 md5 `8FB52B3127D8D106D0529C4E290B406B` 一致，v44 备份为 `F:\bak\uImage_recovery.v44`）；插回盒子上电即跑 v45。

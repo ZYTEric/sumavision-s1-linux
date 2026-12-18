@@ -329,3 +329,37 @@ addrconf_rs_timer (软中断) → printk → vt_console_print → fbcon 光标
 4. **把日志调低会把 bug 一起调没**。`loglevel=4` 让 `ifconfig` 的原子上下文
    BUG"消失"了六个小时，实际是那条警告被屏蔽。看不见不等于不存在，
    调低日志前先问一句：它挡住了什么。
+
+## 2026-12-18 · 认证被踢 + 探测卡死（v44）
+
+连续三天白天"静默失联"（06:00 上电、10:57 / 15:13 / 11:23 云端同时掉 16 条连接、当天不再回来）。
+云端只能看到连接消失，盒子侧靠 ESP32 串口抓现场才看清真相：**盒子一直活着，没死**。
+
+**根因链**：
+
+1. 校园网 SRun 会话被踢（门户 `10.0.0.1:80` 可达，其余全断，时间不固定）；
+2. `auth-wd` 在 10:57 第一次走到 `net_ok()` 的兜底 `nc -w 3 223.5.5.5 443` 时，
+   busybox nc 的 `-w` 在这块板子的 uClibc 上没生效 —— 进程停在 `poll_schedule_timeout`
+   挂了 3.5 小时（`ps` 里 PID 14341 一直挂着），整条认证守护循环从此卡死；
+3. 于是没人重登门户，wdog 开始 16 个 agent 每 90 秒重启一轮、每 3 轮重拨 DHCP；
+4. `dhcp_start()` 判"拿到 IP"只看 `ifconfig` 非空，而 `killall udhcpc` 并不会清掉旧地址，
+   导致日志里连续 6 条 `eth0 got ip after redial` 全是假阳性；
+5. 12:47 租约到期后 `udhcpc -n` 退出，被反复拉起、每次 ~12s 拿不到租约就退。
+
+**现场恢复**：经 ESP32 `/tx` 串口 shell 手工跑 `/tmp/bin/s1auth -c /etc/campus.conf -i <ip>`
+→ `RC=0`，ping 立刻恢复，1 分钟内 16/16 重新入池（14:18:54 云端 `pool=16`）。
+
+**v44 修复**（`src/rootfs/init`）：
+
+- 新增 `nc_bounded <秒> <stdin|none> <stdout|none> [nc 参数...]`：后台起 nc，每秒看
+  `/proc/<pid>/stat` 状态（Z 即结束），超时 `kill` → 兜底 `kill -9`，返回 124。
+  `net_ok` / `portal_ok` / `portal_macauth` / 上行云的 `nc` 探测全部改走它；
+- `dhcp_start()` 先 `ifconfig eth0 0.0.0.0` 清掉旧地址再起 udhcpc，等真租约；
+- boot banner 改为 `v44 bounded-probe+dhcp-flush, cloud 9443`。
+
+**版本台账**：
+
+| 版本 | 大小 | md5 | 备注 |
+|---|---|---|---|
+| v43 | 6,047,488 | `A1D7354F38D70B5784E01C365A4B479E` | 让出 443 改连 9443 + DHCP 续租 |
+| **v44** | **6,047,592** | **`515ac96400e233ff1be03367713f0108`** | 探测硬超时 + dhcp 重拨清旧址 |

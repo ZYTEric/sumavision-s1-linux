@@ -67,7 +67,7 @@ echo 4 > /proc/sys/kernel/printk 2>/dev/null
 # 同时打到 HDMI(tty0), 不接串口也能看见状态
 say() { printf '\r%s\n' "$*" > /dev/tty0 2>/dev/null; }
 
-log "==== S1 Linux boot (v43 stateless+wdog+dhcp-renew, cloud 9443) ===="
+log "==== S1 Linux boot (v44 bounded-probe+dhcp-flush, cloud 9443) ===="
 log "kernel: $(uname -a)"
 
 # ---- 熵源自检: dropbear 的 KEX 全靠它, 缺了会静默死 ----
@@ -306,6 +306,10 @@ udhcpc_alive() {
 dhcp_start() {   # $1 = 最多等多少秒
     killall udhcpc 2>/dev/null
     sleep 1
+    # v44: 重拨前先清掉旧地址。旧版直接判 eth0_ip 非空, 而 kill udhcpc 不会清地址,
+    # 于是第一次循环就"看到"旧 IP 直接 return 0 —— 全是假阳性
+    # (12-18 日志里连着 6 条 "eth0 got ip after redial" 实际一个包都没发出去)。
+    ifconfig $IFACE 0.0.0.0 2>/dev/null
     udhcpc -i $IFACE -n -t 4 -T 3 -s /etc/udhcpc.script </dev/null >/dev/null 2>&1 &
     _dhpid=$!
     _dhn=0
@@ -322,6 +326,39 @@ dhcp_start() {   # $1 = 最多等多少秒
     return 1
 }
 
+# ---- v44: nc 硬超时封装 ----
+# 教训 (12-18): busybox nc 的 "-w 3" 在这块板子的 uClibc 上并不可靠。
+# 目标地址黑洞时 nc 会永远停在 poll_schedule_timeout 里 (实测挂 3.5 小时不返回),
+# 把调用它的 auth-wd 整条守护循环卡死 -> 认证被踢后再也没人重登 -> 云端"静默失联"。
+# 所以凡是探测类 nc 一律走这里: 后台起 nc, 本 shell 每秒看一次 /proc 状态 (Z=僵尸即结束),
+# 超时就 kill -9 并返回 124; 正常结束则原样返回 nc 的退出码。
+proc_state() { sed 's/^[^)]*) //' /proc/$1/stat 2>/dev/null | cut -d' ' -f1; }
+nc_bounded() {   # $1=超时秒 $2=stdin 文件(none=/dev/null) $3=stdout 文件(none=/dev/null) $4..=nc 参数
+    _t=$1; _in=$2; _out=$3; shift 3
+    [ "$_in" = none ] && _in=/dev/null
+    [ "$_out" = none ] && _out=/dev/null
+    nc "$@" < "$_in" > "$_out" 2>/dev/null &
+    _p=$!
+    _n=0; _st=run
+    while [ $_n -lt $_t ]; do
+        _st=$(proc_state $_p)
+        [ -z "$_st" ] && break
+        [ "$_st" = Z ] && break
+        sleep 1
+        _n=$((_n+1))
+    done
+    _st=$(proc_state $_p)
+    if [ -n "$_st" ] && [ "$_st" != Z ]; then
+        kill $_p 2>/dev/null
+        sleep 1
+        kill -9 $_p 2>/dev/null
+        wait $_p 2>/dev/null
+        return 124
+    fi
+    wait $_p 2>/dev/null
+    return $?
+}
+
 net_ok() {
     # 判据只看"能不能到公网" —— 故意不依赖自家云服务器/VPS。
     # 原因: VPS 维护、上新功能、重启 s1relay 的时候, 公网本身是通的;
@@ -330,15 +367,18 @@ net_ok() {
     ping -c 1 -W 2 223.5.5.5 >/dev/null 2>&1 && return 0
     ping -c 1 -W 2 1.1.1.1  >/dev/null 2>&1 && return 0
     # ICMP 被墙时的兜底: 和 223.5.5.5:443 建 TCP (不碰自家 VPS)
-    nc -w 3 223.5.5.5 443 </dev/null >/dev/null 2>&1 && return 0
+    # v44: 不再裸跑 nc -w 3 (会无限挂起), 4 秒硬超时
+    nc_bounded 4 none none -w 3 223.5.5.5 443 && return 0
     return 1
 }
 
 portal_ok() {
     # 门户本身是否可达。链路断/校园网维护时, 门户一定不可达, 这时重登纯属白撞 BAS。
     # 实测: 拔网线 1 分钟, SRun 会话并不会掉(add_time 不变), 插回就恢复。
-    printf 'GET /srun_portal_pc?ac_id=2&theme=pro HTTP/1.0\r\nHost: 10.0.0.1\r\n\r\n' \
-      | nc -w 3 10.0.0.1 80 2>/dev/null | grep -q -i 'HTTP/'
+    printf 'GET /srun_portal_pc?ac_id=2&theme=pro HTTP/1.0\r\nHost: 10.0.0.1\r\n\r\n' > /tmp/.portal_req
+    rm -f /tmp/.portal_resp
+    nc_bounded 4 /tmp/.portal_req /tmp/.portal_resp -w 3 10.0.0.1 80
+    grep -q -i 'HTTP/' /tmp/.portal_resp 2>/dev/null
 }
 
 portal_reauth() {
@@ -357,9 +397,9 @@ portal_reauth() {
 # 无感知(被动)探测: 打开门户页, 若本机 MAC 还在门户记忆池(最近两个登录过的 MAC),
 # 服务端会直接放行, 不需要账密。这里只负责"敲门", 成功与否靠 net_ok 复验。
 portal_macauth() {
-    printf 'GET /srun_portal_pc?ac_id=2&theme=pro HTTP/1.0\r\nHost: 10.0.0.1\r\nUser-Agent: Mozilla/5.0\r\n\r\n' \
-        | nc -w 4 10.0.0.1 80 > /dev/null 2>&1
-    sleep 3
+    printf 'GET /srun_portal_pc?ac_id=2&theme=pro HTTP/1.0\r\nHost: 10.0.0.1\r\nUser-Agent: Mozilla/5.0\r\n\r\n' > /tmp/.portal_req2
+    nc_bounded 6 /tmp/.portal_req2 none -w 4 10.0.0.1 80
+    sleep 2
 }
 
 # 数一下现在有多少个 s1agent 进程（master + worker 都算）
@@ -435,7 +475,7 @@ fi
           OK=""
           # 云端地址：与编译 s1agent 时的 -DCLOUD_HOST 保持一致，可从 /etc/cloud-host 覆盖
           CH=$(cat /etc/cloud-host 2>/dev/null)
-          [ -n "$CH" ] && nc -w 3 "$CH" 9443 </dev/null >/dev/null 2>&1 && OK=1
+          [ -n "$CH" ] && nc_bounded 4 none none -w 3 "$CH" 9443 && OK=1
           [ -z "$OK" ] && ping -c 2 -W 3 223.5.5.5 >/dev/null 2>&1 && OK=1
           if [ -n "$OK" ]; then
               log "UPLINK OK (mac=$M ip=$IP)"

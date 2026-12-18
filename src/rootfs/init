@@ -67,7 +67,7 @@ echo 4 > /proc/sys/kernel/printk 2>/dev/null
 # 同时打到 HDMI(tty0), 不接串口也能看见状态
 say() { printf '\r%s\n' "$*" > /dev/tty0 2>/dev/null; }
 
-log "==== S1 Linux boot (v44 bounded-probe+dhcp-flush, cloud 9443) ===="
+log "==== S1 Linux boot (v45 http-probe net_ok, cloud 9443) ===="
 log "kernel: $(uname -a)"
 
 # ---- 熵源自检: dropbear 的 KEX 全靠它, 缺了会静默死 ----
@@ -366,9 +366,16 @@ net_ok() {
     # 结果把用户正在用的设备顶下线, 还可能撞上 BAS 限流。
     ping -c 1 -W 2 223.5.5.5 >/dev/null 2>&1 && return 0
     ping -c 1 -W 2 1.1.1.1  >/dev/null 2>&1 && return 0
-    # ICMP 被墙时的兜底: 和 223.5.5.5:443 建 TCP (不碰自家 VPS)
-    # v44: 不再裸跑 nc -w 3 (会无限挂起), 4 秒硬超时
-    nc_bounded 4 none none -w 3 223.5.5.5 443 && return 0
+    # v45: "TCP 能连上"不等于"通网"! 实测 (12-18 挤下线复现): 未认证时校园网对任意外网 IP:443/80
+    # 也直接回 SYN-ACK (透明劫持入口), nc 连 223.5.5.5:443 秒回 0 -> net_ok 假阳性 ->
+    # auth-wd 以为网是好的, 永不重登门户。v45 改成 HTTP 内容校验:
+    # 只认响应里的特征串; 被劫持的门户跳转页 / 超时 / 空文件都不算通。
+    rm -f /tmp/.netprobe.$$
+    wget -T 5 -q -O /tmp/.netprobe.$$ http://www.msftconnecttest.com/connecttest.txt 2>/dev/null
+    grep -q 'Microsoft Connect Test' /tmp/.netprobe.$$ 2>/dev/null && { rm -f /tmp/.netprobe.$$; return 0; }
+    wget -T 5 -q -O /tmp/.netprobe.$$ http://captive.apple.com/hotspot-detect.html 2>/dev/null
+    grep -q 'Success' /tmp/.netprobe.$$ 2>/dev/null && { rm -f /tmp/.netprobe.$$; return 0; }
+    rm -f /tmp/.netprobe.$$
     return 1
 }
 
@@ -473,10 +480,9 @@ fi
               log "NAT early: wlan0 -> $IFACE (pre-auth portal reachable)"
           fi
           OK=""
-          # 云端地址：与编译 s1agent 时的 -DCLOUD_HOST 保持一致，可从 /etc/cloud-host 覆盖
-          CH=$(cat /etc/cloud-host 2>/dev/null)
-          [ -n "$CH" ] && nc_bounded 4 none none -w 3 "$CH" 9443 && OK=1
-          [ -z "$OK" ] && ping -c 2 -W 3 223.5.5.5 >/dev/null 2>&1 && OK=1
+          # v45: 原来用 nc 连云端 9443 "连上即通网", 未认证时 SYN 也会被放行 -> 假阳性,
+          # 开机会误判成已联网而跳过重登。统一改用 net_ok 的 ping + HTTP 内容校验。
+          net_ok && OK=1
           if [ -n "$OK" ]; then
               log "UPLINK OK (mac=$M ip=$IP)"
               say "UPLINK OK  mac=$M  ip=$IP"

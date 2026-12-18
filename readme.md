@@ -371,3 +371,41 @@ addrconf_rs_timer (软中断) → printk → vt_console_print → fbcon 光标
   （VPS 上 `s1esp-log.service` 落盘 `/var/log/s1/esp32.log`），
   订阅 `s1/esp32/cmd` 把 `sudo s1esp '<命令>'` 发来的文本写进盒子串口。
   实测：STA 拿到 192.168.5.12、MQTT online、`cmds:1`、日志落盘成功。
+
+## 2026-12-18 晚 · v44 复现：net_ok 假阳性（v45）
+
+用户手动把盒子挤下线后，v44 没有自愈：s1relay 掉到 `alive=0 pool=0/24`，
+3 分钟里串口与 `/tmp/s1.log` 一条 `auth-wd` 日志都没有（`sleep 15` 进程还在，说明循环没卡死）。
+
+**现场实测定因**（经 ESP32 串口在盒子上直接跑 `/init` 里的函数）：
+
+- 把 v44 的 `net_ok` 原样抽出来跑：公网已断（ping 223.5.5.5 / 1.1.1.1 均 100% 丢包），
+  但 `net_ok` 仍返回 **0（通网）**，耗时 4 秒；
+- 逐条拆开：`nc -w 3 223.5.5.5 443` 返回 **0** —— 未认证时校园网对任意外网 TCP 也直接回
+  SYN-ACK（透明劫持入口），"连得上"≠"通网"；`wget http://223.5.5.5/` 也返回 0，
+  但内容是 265 字节的门户跳转页；
+- 结论：`auth-wd` 每次 `net_ok` 都被判"网是好的"，永远不会进入重登分支。
+
+**v45 修复**（`src/rootfs/init`）：
+
+- `net_ok()` 去掉 `nc` TCP 探测，改为 **ping + HTTP 内容校验**：
+  `wget -T 5` 拉 `msftconnecttest.com/connecttest.txt`（认特征串 `Microsoft Connect Test`）
+  和 `captive.apple.com/hotspot-detect.html`（认 `Success`），劫持页 / 空文件 / 超时都不算通；
+  探测文件按 `$$` 隔离（`/tmp/.netprobe.$$`）；两个端点已认证态实测均返回预期内容；
+- 开机上行判定里"nc 连云端 9443 即通网"同样有假阳性（未认证时开机会误判已联网跳过重登），
+  统一改用 `net_ok`；
+- boot banner 改为 `v45 http-probe net_ok, cloud 9443`。
+- 在线验证：在盒子上用 `iptables` 临时 DROP ICMP + 80 端口模拟断网，`probe_ok` 返回 1（断）；
+  撤掉规则后返回 0（通）。
+
+**版本台账**：
+
+| 版本 | 大小 | md5 | 备注 |
+|---|---|---|---|
+| v43 | 6,047,488 | `A1D7354F38D70B5784E01C365A4B479E` | 让出 443 改连 9443 + DHCP 续租 |
+| v44 | 6,047,592 | `515ac96400e233ff1be03367713f0108` | 探测硬超时 + dhcp 重拨清旧址（net_ok 假阳性） |
+| **v45** | **6,047,792** | **`8fb52b3127d8d106d0529c4e290b406b`** | net_ok 改 HTTP 内容校验；cpio init md5 `5c15547a49781582995ef81b6b86362f` |
+
+**当晚状态**：盒子当时跑着 v44 镜像、SD 卡仍是 v44（无法远程写卡）。为不让当晚再失联，
+经串口在线贴了一个临时守护 `/tmp/authwd2.sh`（与 v45 同判据，落盘 `/tmp`，重启即失效），
+并手工跑 `s1auth` 恢复入池（pool=16）。下次拿到实物时把 `uImage-v45.img` 写入 SD 卡覆盖。

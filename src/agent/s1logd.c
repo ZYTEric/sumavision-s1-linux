@@ -79,6 +79,7 @@ static char g_boothex[16];
 static unsigned int g_seq = 1;
 static long g_off = 0;
 static FILE *g_lf = NULL;
+static unsigned long g_ino = 0;   /* v46: 当前打开文件的 inode，用于发现 /tmp/s1.log 被裁剪替换 */
 static long g_bytes = 0;
 static double g_rate = BUCKET_RATE;
 static double g_tokens = BUCKET_CAP;
@@ -343,7 +344,14 @@ static void open_logfile(void)
         }
     }
     g_lf = fopen(LOGFILE, "r");
-    if (g_lf) fseek(g_lf, g_off, SEEK_SET);
+    if (g_lf) {
+        /* v46: 记住 inode，泵日志时据此发现"文件被 mv 换成了新 inode"。
+         * 注意：本机 uClibc 的 stat(按路径) 在 /tmp(tmpfs) 上返回 st_ino=0（实测），
+         * 只有 fstat(已打开的 fd) 才给真 inode，所以这里必须用 fstat。 */
+        struct stat fs;
+        if (fstat(fileno(g_lf), &fs) == 0) g_ino = (unsigned long)fs.st_ino;
+        fseek(g_lf, g_off, SEEK_SET);
+    }
 }
 
 static int do_connect(void)
@@ -497,6 +505,31 @@ int main(void)
                 char ln[512];
                 long pos, size;
                 last_poll = now;
+
+                /* v46: init 的裁剪循环是 "tail -c 32768 > cut && mv cut /tmp/s1.log",
+                 * 会把 /tmp/s1.log 换成新 inode。旧 FILE* 指着的旧 inode 不再增长，
+                 * v45 之前会永远等不到新行 (2026-12-19 06:47 实测冻结 9.5 小时，心跳照常)。
+                 * 这里每次轮询 stat 路径：inode 变了就重开新文件，并把偏移对齐到
+                 * "旧文件大小 - 新文件大小"（新文件 = 旧文件尾部拷贝），已发过的尾巴不重发。 */
+                {
+                    struct stat nst, ost;
+                    /* 旧文件被 mv 换掉后 nlink 变 0（uClibc stat(路径) 的 st_ino 不可信，
+                     * 见 open_logfile 注释），用 fstat 旧 fd 的 nlink 判断最可靠 */
+                    if (fstat(fileno(g_lf), &ost) == 0 && ost.st_nlink == 0) {
+                        long keep = 0;
+                        fclose(g_lf);
+                        g_lf = fopen(LOGFILE, "r");
+                        if (!g_lf) goto skip;
+                        if (fstat(fileno(g_lf), &nst) == 0 && g_off <= ost.st_size) {
+                            keep = g_off - (ost.st_size - (long)nst.st_size);
+                            if (keep < 0) keep = 0;
+                            if (keep > (long)nst.st_size) keep = (long)nst.st_size;
+                            g_ino = (unsigned long)nst.st_ino;
+                        }
+                        g_off = keep;
+                        fseek(g_lf, g_off, SEEK_SET);
+                    }
+                }
 
                 fseek(g_lf, 0, SEEK_END);
                 size = ftell(g_lf);

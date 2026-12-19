@@ -67,7 +67,7 @@ echo 4 > /proc/sys/kernel/printk 2>/dev/null
 # 同时打到 HDMI(tty0), 不接串口也能看见状态
 say() { printf '\r%s\n' "$*" > /dev/tty0 2>/dev/null; }
 
-log "==== S1 Linux boot (v45 http-probe net_ok, cloud 9443) ===="
+log "==== S1 Linux boot (v46 inode-aware logd, cloud 9443) ===="
 log "kernel: $(uname -a)"
 
 # ---- 熵源自检: dropbear 的 KEX 全靠它, 缺了会静默死 ----

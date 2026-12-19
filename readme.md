@@ -410,3 +410,37 @@ addrconf_rs_timer (软中断) → printk → vt_console_print → fbcon 光标
 **当晚状态**：盒子当时跑着 v44 镜像、SD 卡仍是 v44（无法远程写卡）。为不让当晚再失联，
 经串口在线贴了一个临时守护 `/tmp/authwd2.sh`（与 v45 同判据，落盘 `/tmp`，重启即失效），
 并手工跑 `s1auth` 恢复入池（pool=16）。随后用户把 SD 卡交给本地读到，已写入 `F:\uImage_recovery`（回读 md5 `8FB52B3127D8D106D0529C4E290B406B` 一致，v44 备份为 `F:\bak\uImage_recovery.v44`）；插回盒子上电即跑 v45。
+
+## 2026-12-19 · 日志回传冻结与 v46（在线热换 s1logd，镜像备好未刷卡）
+
+**现象**：盒子本身在线稳定（janitor `alive=16`、心跳 uptime 连续、24h 无重启），
+但云端收到的盒端日志在 **06:47:35**（seq=915）后冻结，`c5093c11-*.log` 的 mtime 停住；
+relay 的 `s1log stats frames=915 hb=730` 恒定，只有心跳在走。
+
+**根因**：init 的日志裁剪循环每 60s 做 `tail -c 32768 /tmp/s1.log > /tmp/s1.log.cut && mv -f cut /tmp/s1.log`，
+`mv` 把路径换成了**新 inode**；而 `s1logd` 只 `fopen` 一次并一直持有旧 inode 的 `FILE*`，
+旧文件不再增长 → 泵的 `pos == size` 永远成立，日志冻结（心跳/agent 连接是另一条路不受影响）。
+
+**绕坑记录**：本机 uClibc 对 `/tmp`(tmpfs) 的 `stat(路径)` 返回 **`st_ino=0`**（交叉编译小测试实测），
+只有 `fstat(已打开 fd)` 才给真 inode；所以 v46 用 `fstat` 旧 fd 看 `st_nlink==0` 判断文件被替换。
+
+**v46 修复**（`src/agent/s1logd.c`）：
+- 泵日志每轮 `fstat(fileno(g_lf))`，`st_nlink==0`（旧文件被 mv 掉）时重开 `/tmp/s1.log`，
+  偏移对齐 `old_off - (old_size - new_size)`（新文件 = 旧文件尾部拷贝）并 clamp，已发过的尾巴不重发；
+- 保留原地截断处理（`g_off > size` 归零重读）；`init` boot banner 改为 `v46 inode-aware logd, cloud 9443`。
+
+**在线热换（v45 盒子未重启、未刷卡）**：经 VPS relay 转发 `127.0.0.1:19080` → 盒子 `s1shell`（裸 sh），
+base64/gzip 分块上传 → `/tmp/s1logd.new` 校验 md5 → 覆盖 `/tmp/bin/s1logd`（备份 `/tmp/s1logd.v45.bak`）→
+`kill $(cat /tmp/s1logd.pid)`，由 init 守护 60s 内自动拉起。新进程从 `/tmp/s1logd.state` 续接
+bootid `c5093c11` / seq（916 起），云端日志恢复（mtime 16:32 更新，补回 916–1028 及后续新行）。
+**inode 检测实测**：往 `/tmp/s1.log` 灌 32KB 触发裁剪（inode 948815→961158，大小 67KB→32.9KB），
+新 s1logd 自动重开并继续回传（seq 延续到 1698，云端出现 16:54 的 `logd up=89922` 行）。
+（注：大流量灌入会触发 256B/s 令牌桶，表现为暂停滞后，属预期节流。）
+
+**版本台账**：
+
+| 版本 | 大小 | md5 | 备注 |
+|---|---|---|---|
+| **v46** | **6,048,556** | **`e75ea407809df28a2d6d5ba4b0365329`** | s1logd 修 inode 换文件后日志冻结；init banner v46；cpio init md5 `d121e519e34fafbc2916e99b6381d861`、s1logd(未 strip) `079e07d17c69d9ce268e071710f2bcae`、热换用 strip 版 `1b3005aa373e482825670acd76fdf617` |
+
+v46 镜像 `build/2026-12-06/uImage-v46.img` 已构建，**暂未写入 SD 卡**（用户近期不做刷写维护）。

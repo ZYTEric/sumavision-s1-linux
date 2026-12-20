@@ -453,7 +453,7 @@ static int selftest(void)
 
 /* 读 KEY=VALUE 形式的配置文件（忽略注释/空行/引号/export 前缀） */
 static int load_cfg(const char *path, char *user, size_t us, char *pass, size_t ps,
-                    char *ip, size_t is, int *ac)
+                    char *ip, size_t is, char *host, size_t hs, int *ac)
 {
     FILE *f = fopen(path, "r");
     char line[256];
@@ -484,6 +484,8 @@ static int load_cfg(const char *path, char *user, size_t us, char *pass, size_t 
             snprintf(pass, ps, "%s", val); got++;
         } else if (!strcmp(key, "CAMPUS_IP") || !strcmp(key, "ip")) {
             snprintf(ip, is, "%s", val);
+        } else if (!strcmp(key, "CAMPUS_PORTAL") || !strcmp(key, "CAMPUS_HOST") || !strcmp(key, "HOST") || !strcmp(key, "host")) {
+            snprintf(host, hs, "%s", val);
         } else if (!strcmp(key, "CAMPUS_AC") || !strcmp(key, "ac_id")) {
             *ac = atoi(val);
         }
@@ -494,6 +496,7 @@ static int load_cfg(const char *path, char *user, size_t us, char *pass, size_t 
 
 int main(int argc, char **argv)
 {
+    /* host 的默认值只是占位；真实门户地址用 -H 或配置里的 CAMPUS_PORTAL 传入 */
     char user[64] = "", pass[64] = "", ip[32] = "", host[32] = "10.0.0.1";
     char given_token[256] = "";
     const char *cfg = NULL;
@@ -522,7 +525,7 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "-D")) verbose = 1;
         else { fprintf(stderr, "unknown arg %s\n", argv[i]); return 2; }
     }
-    if (cfg && load_cfg(cfg, user, sizeof(user), pass, sizeof(pass), ip, sizeof(ip), &ac) < 0) {
+    if (cfg && load_cfg(cfg, user, sizeof(user), pass, sizeof(pass), ip, sizeof(ip), host, sizeof(host), &ac) < 0) {
         fprintf(stderr, "cannot read %s\n", cfg); return 2;
     }
     if (!user[0] || !pass[0]) { fprintf(stderr, "-u/-p or -c file required\n"); return 2; }

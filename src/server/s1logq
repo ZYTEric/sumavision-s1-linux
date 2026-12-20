@@ -1,0 +1,200 @@
+#!/usr/bin/env python3
+"""s1logq - 盒子日志回传查询工具
+
+  s1logq list                    会话总览
+  s1logq tail <bootid|mac> [n]   正文尾部（默认 50 行）
+  s1logq grep <keyword>          全量搜索正文
+  s1logq hb <bootid|mac> [n]     心跳尾部（默认 20 行）
+  s1logq dead [秒]               超过 N 秒无心跳（默认 300）
+"""
+import glob
+import os
+import re
+import sys
+import time
+
+D = os.environ.get("S1_BOXDIR", "/var/log/s1/box")
+BOOT_RE = re.compile(r"^([0-9a-f]{8})")
+
+
+def boots():
+    ids = set()
+    for p in glob.glob(os.path.join(D, "*")):
+        m = BOOT_RE.match(os.path.basename(p))
+        if m:
+            ids.add(m.group(1))
+    return sorted(ids)
+
+
+def mac_of(bid):
+    for p in glob.glob(os.path.join(D, bid + "-*.log*")):
+        m = re.match(re.escape(bid) + r"-([0-9A-Za-z]+)\.log", os.path.basename(p))
+        if m and m.group(1) != "unknown":
+            return m.group(1)
+    return "-"
+
+
+def seq_of(bid):
+    try:
+        with open(os.path.join(D, bid + ".seq")) as f:
+            return int(f.read().strip() or 0)
+    except Exception:
+        return 0
+
+
+def size_of(bid):
+    n = 0
+    for p in glob.glob(os.path.join(D, bid + "-*.log*")):
+        try:
+            n += os.path.getsize(p)
+        except Exception:
+            pass
+    return n
+
+
+def hb_lines(bid):
+    try:
+        with open(os.path.join(D, bid + ".hb")) as f:
+            return [x for x in f.read().splitlines() if x.strip()]
+    except Exception:
+        return []
+
+
+def last_hb_ts(bid):
+    ls = hb_lines(bid)
+    if not ls:
+        return None
+    try:
+        return time.mktime(time.strptime(ls[-1].split("\t")[0], "%Y-%m-%d %H:%M:%S"))
+    except Exception:
+        return None
+
+
+def age(bid):
+    ts = last_hb_ts(bid)
+    if ts is None:
+        return None
+    return max(0, int(time.time() - ts))
+
+
+def resolve(key):
+    k = (key or "").lower()
+    kd = k.replace(":", "").replace("-", "")
+    for bid in boots():
+        if bid == k:
+            return bid
+        mac = mac_of(bid).lower().replace(":", "").replace("-", "")
+        if mac != "" and mac == kd:
+            return bid
+    return None
+
+
+def human(n):
+    for u in ("B", "K", "M", "G"):
+        if n < 1024 or u == "G":
+            return ("%d%s" % (n, u)) if u == "B" else ("%.1f%s" % (n, u))
+        n /= 1024.0
+
+
+def cmd_list():
+    ids = boots()
+    if not ids:
+        print("no sessions under %s" % D)
+        return
+    print("%-9s %-13s %8s %8s  %-19s %s" % ("BOOTID", "MAC", "LASTSEQ", "SIZE", "LASTHB", "STATUS"))
+    for bid in ids:
+        a = age(bid)
+        ts = "-"
+        ls = hb_lines(bid)
+        if ls:
+            ts = ls[-1].split("\t")[0]
+        if a is None:
+            st = "no-hb"
+        elif a <= 300:
+            st = "alive %ds" % a
+        else:
+            st = "dead %ds" % a
+        print("%-9s %-13s %8d %8s  %-19s %s" % (bid, mac_of(bid), seq_of(bid), human(size_of(bid)), ts, st))
+
+
+def cmd_tail(key, n):
+    bid = resolve(key)
+    if not bid:
+        print("not found: %s" % key)
+        return 1
+    files = sorted(glob.glob(os.path.join(D, bid + "-*.log*")), key=lambda p: (".log." in p, p))
+    lines = []
+    for p in files:
+        try:
+            with open(p, errors="replace") as f:
+                lines.extend(f.read().splitlines())
+        except Exception:
+            pass
+    for line in lines[-n:]:
+        print(line)
+    return 0
+
+
+def cmd_grep(kw):
+    hits = 0
+    for p in sorted(glob.glob(os.path.join(D, "*.log*"))):
+        try:
+            with open(p, errors="replace") as f:
+                for i, line in enumerate(f, 1):
+                    if kw in line:
+                        print("%s:%d:%s" % (os.path.basename(p), i, line.rstrip("\n")))
+                        hits += 1
+        except Exception:
+            pass
+    print("-- %d hit(s)" % hits)
+    return 0 if hits else 2
+
+
+def cmd_hb(key, n):
+    bid = resolve(key)
+    if not bid:
+        print("not found: %s" % key)
+        return 1
+    for line in hb_lines(bid)[-n:]:
+        print(line)
+    return 0
+
+
+def cmd_dead(sec):
+    ids = boots()
+    if not ids:
+        print("no sessions under %s" % D)
+        return 0
+    for bid in ids:
+        a = age(bid)
+        if a is None or a > sec:
+            print("%s %s %s" % (bid, mac_of(bid), "-" if a is None else "%ds" % a))
+    return 0
+
+
+def main():
+    if not os.path.isdir(D):
+        print("no data dir: %s" % D)
+        return 3
+    a = sys.argv[1:]
+    if not a:
+        print(__doc__.strip())
+        return 2
+    c = a[0]
+    if c == "list":
+        cmd_list()
+        return 0
+    if c == "tail":
+        return cmd_tail(a[1] if len(a) > 1 else "", int(a[2]) if len(a) > 2 else 50)
+    if c == "grep":
+        return cmd_grep(a[1] if len(a) > 1 else "")
+    if c == "hb":
+        return cmd_hb(a[1] if len(a) > 1 else "", int(a[2]) if len(a) > 2 else 20)
+    if c == "dead":
+        return cmd_dead(int(a[1]) if len(a) > 1 else 300)
+    print(__doc__.strip())
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

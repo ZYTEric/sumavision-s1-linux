@@ -107,7 +107,7 @@ CMDS = [
     "cat /tmp/agent.count 2>/dev/null",
     "cat /tmp/agent.restarts 2>/dev/null",
     "ping -c 2 -W 3 223.5.5.5 >/dev/null 2>&1 && echo PING_OK || echo PING_FAIL",
-    "wget -q -O - 'http://10.0.0.1/cgi-bin/rad_user_info?callback=cb' 2>/dev/null | grep -c user_name",
+    "P=$(grep -h '^CAMPUS_PORTAL=' /mnt/campus.conf /etc/campus.conf 2>/dev/null | head -1 | cut -d= -f2- | tr -d '\\r\"'); [ -n \"$P\" ] && wget -q -O - \"http://$P/cgi-bin/rad_user_info?callback=cb\" 2>/dev/null | grep -c user_name || echo 0",
     "[ -n \"$(cat /tmp/s1dhcpd.pid 2>/dev/null)\" ] && [ -d /proc/$(cat /tmp/s1dhcpd.pid 2>/dev/null) ] && echo DHCP_OK || echo DHCP_DEAD",
     "tail -n 200 /tmp/agent.log 2>/dev/null | grep -c 'pool full'",
     "tail -n 2 /tmp/s1auth.log 2>/dev/null; echo AUTH_END",

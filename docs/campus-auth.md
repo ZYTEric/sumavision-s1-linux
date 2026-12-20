@@ -99,9 +99,12 @@ GET /srun_portal_pc?ac_id=<ac>&theme=pro
 
 三个设计要点：
 
-1. **`net_ok` 不碰自家 VPS**。判据是 `ping 223.5.5.5` → `ping 1.1.1.1`
-   → `nc -w 3 223.5.5.5 443` 三级兜底。用自家服务器当判据，服务器一维护
-   就会被误判成"网断了"，然后去无意义地重登。
+1. **`net_ok` 不碰自家 VPS**。先 `ping 223.5.5.5`、`ping 1.1.1.1`，都不通时用
+   `wget -T 5` 拉两个 captive 探测端点并校验内容（`msftconnecttest.com/connecttest.txt`
+   认 `Microsoft Connect Test`，`captive.apple.com/hotspot-detect.html` 认 `Success`）。
+   校园网未认证时对任意外网 TCP 也会回 SYN-ACK 并塞门户跳转页，只测 TCP 连通或只看
+   HTTP 200 都会把"没通网"误判成"通网"（v44 的 `net_ok` 假阳性），所以必须看内容。
+   不用自家服务器当判据：服务器一维护就会被误判成"网断了"，然后去无意义地重登。
 2. **门户可达性门禁**。拔网线 1 分钟时，`net_ok` 必然失败，但会话其实还在
    （实测 `add_time` 一分钟没变）。没有门禁的话，守护会对着不可达的门户
    连打三次登录，白撞 BAS 还可能触发服务端限流。加了 `portal_ok()`
@@ -116,8 +119,8 @@ GET /srun_portal_pc?ac_id=<ac>&theme=pro
 ```
 CAMPUS_USER=<账号>
 CAMPUS_PASS=<密码>
+CAMPUS_PORTAL=<门户 ip>    # 门户地址，通常是内网 IP；portal_ok/portal_macauth 探测和 s1auth -H 都用它
 CAMPUS_AC=<ac_id>          # 门户站点的接入点编号，各校不同
-CAMPUS_HOST=<portal ip>    # 门户地址，通常是内网 IP
 ```
 
 `/etc/uplink-mac` 决定 eth0 的 MAC。它在"借用已认证设备会话"的场景里有用，

@@ -282,6 +282,17 @@ campus_conf() {
     return 1
 }
 
+# 门户地址（portal host）：仓库里只有占位值，真实值写在 campus.conf 的 CAMPUS_PORTAL 里（不入库）。
+PORTAL_HOST_DEFAULT="10.0.0.1"
+portal_host() {
+    _c=$(campus_conf 2>/dev/null)
+    if [ -n "$_c" ] && [ -f "$_c" ]; then
+        _h=$(grep '^CAMPUS_PORTAL=' "$_c" 2>/dev/null | head -1 | cut -d= -f2- | tr -d '\r"')
+        [ -n "$_h" ] && { echo "$_h"; return 0; }
+    fi
+    echo "$PORTAL_HOST_DEFAULT"
+}
+
 eth0_ip() {
     _i=$(ifconfig $IFACE 2>/dev/null | grep -o 'inet addr:[0-9.]*' | cut -d: -f2 | head -1)
     [ -z "$_i" ] && _i=$(ip -4 addr show $IFACE 2>/dev/null | grep -o 'inet [0-9.]*' | head -1 | cut -d' ' -f2)
@@ -382,9 +393,10 @@ net_ok() {
 portal_ok() {
     # 门户本身是否可达。链路断/校园网维护时, 门户一定不可达, 这时重登纯属白撞 BAS。
     # 实测: 拔网线 1 分钟, SRun 会话并不会掉(add_time 不变), 插回就恢复。
-    printf 'GET /srun_portal_pc?ac_id=2&theme=pro HTTP/1.0\r\nHost: 10.0.0.1\r\n\r\n' > /tmp/.portal_req
+    PH=$(portal_host)
+    printf 'GET /srun_portal_pc?ac_id=2&theme=pro HTTP/1.0\r\nHost: %s\r\n\r\n' "$PH" > /tmp/.portal_req
     rm -f /tmp/.portal_resp
-    nc_bounded 4 /tmp/.portal_req /tmp/.portal_resp -w 3 10.0.0.1 80
+    nc_bounded 4 /tmp/.portal_req /tmp/.portal_resp -w 3 "$PH" 80
     grep -q -i 'HTTP/' /tmp/.portal_resp 2>/dev/null
 }
 
@@ -393,8 +405,9 @@ portal_reauth() {
     [ -x /tmp/bin/s1auth ] || { logw "auth: /tmp/bin/s1auth missing, skip"; return 2; }
     P=$(eth0_ip)
     [ -z "$P" ] && { logw "auth: eth0 has no ip, skip (not a portal problem)"; return 2; }
-    log "auth: re-login to portal (ip=$P conf=$C)"
-    /tmp/bin/s1auth -c "$C" -i "$P" >> /tmp/s1auth.log 2>&1
+    PH=$(portal_host)
+    log "auth: re-login to portal (ip=$P host=$PH conf=$C)"
+    /tmp/bin/s1auth -c "$C" -H "$PH" -i "$P" >> /tmp/s1auth.log 2>&1
     R=$?
     if [ "$R" = "0" ]; then log "auth: re-login OK"; say "PORTAL RE-AUTH OK  ip=$P"
     else logw "auth: re-login rc=$R (see /tmp/s1auth.log)"; fi
@@ -404,8 +417,9 @@ portal_reauth() {
 # 无感知(被动)探测: 打开门户页, 若本机 MAC 还在门户记忆池(最近两个登录过的 MAC),
 # 服务端会直接放行, 不需要账密。这里只负责"敲门", 成功与否靠 net_ok 复验。
 portal_macauth() {
-    printf 'GET /srun_portal_pc?ac_id=2&theme=pro HTTP/1.0\r\nHost: 10.0.0.1\r\nUser-Agent: Mozilla/5.0\r\n\r\n' > /tmp/.portal_req2
-    nc_bounded 6 /tmp/.portal_req2 none -w 4 10.0.0.1 80
+    PH=$(portal_host)
+    printf 'GET /srun_portal_pc?ac_id=2&theme=pro HTTP/1.0\r\nHost: %s\r\nUser-Agent: Mozilla/5.0\r\n\r\n' "$PH" > /tmp/.portal_req2
+    nc_bounded 6 /tmp/.portal_req2 none -w 4 "$PH" 80
     sleep 2
 }
 

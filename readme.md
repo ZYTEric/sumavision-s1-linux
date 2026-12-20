@@ -1,7 +1,8 @@
-# S1 Linux —— 给数码视讯 S1（AML8726-M3）机顶盒的非官方 Linux 固件
+# S1 Linux —— 数码视讯 S1（AML8726-M3）机顶盒的 Linux 固件
 
-一块 2012 年前后的有线电视机顶盒，改用 SD 卡引导的 Linux，全部跑在内存里，
-断电即恢复出厂。开热点、走有线、反向穿到公网 VPS，当一台放在校园网里的小服务器用。
+这是一个给数码视讯（SUMAVISION）S1 有线电视机顶盒用的非官方 Linux 固件。盒子从 SD 卡引导，内核与根文件系统全部运行在内存（initramfs）里，断电后回到初始状态。有线口接入校园网后，固件自动完成 SRun 门户认证并保持在线，Wi-Fi 提供开放热点，同时主动向一台公网 VPS 建立反向连接，使校外可以经 VPS 访问盒子与校内资源；运行日志也通过同一条出口回传到 VPS。
+
+这份固件目前部署在作者的校园网环境中 7×24 运行，状态核对到 2026-12-20。
 
 - 硬件：[`docs/hardware.md`](docs/hardware.md)
 - 构建与刷写：[`docs/build.md`](docs/build.md)
@@ -12,82 +13,139 @@
 
 ---
 
-## 先读：这是什么，适合谁
+## 这是什么
 
-这个项目源自一台放在校园网里的数码视讯 S1 机顶盒：用 SD 卡引导 Linux，根文件系统全在内存，上电自动完成校园网 SRun 认证，再通过反向连接挂到一台公网 VPS 上，让校外经 VPS 访问校内资源。
+项目始于 2026 年 12 月对一台闲置 S1 机顶盒的改造。原机 NAND 的 `boot` 分区在早期实验中被用户态的 `nandwrite` 写坏，此后方案改为只从 SD 卡引导：SPI NOR 中的原厂 U-Boot 在 `upgrade_step=1` 时进入 Recovery 模式，读取 SD 卡 FAT 分区的 `uImage_recovery`，加载由 zImage 和内嵌 initramfs 组成的镜像，运行其中的 `/init`。
 
-**写给谁**：手上有同款 S1（AML8726-M3、`MB-AML8726M3 v1.06` 主板），想把它当常开 Linux 小服务器用的人。不是同款硬件的话，本仓库的内核、驱动、镜像和启动链都用不上。
+整套系统由三部分组成：
 
-**它不是通用发行版**：当前镜像和用户态代码是为“校园网 SRun 认证 + 反向隧道”这条路径裁剪的，换用途要自己改构建。硬件本身也确实有限制：单核 Cortex-A9、内核可见 536 MiB 内存、单百兆网口、板载 8188EU 无线、Linux 2.6.34，没有 RTC 和实体按键，内核太老只能跑静态 uClibc 用户态。场景定制和硬件上限是两回事，下面分开列。
+- 盒子端：`src/rootfs/`（init 与配置模板、小工具）和 `src/agent/`（五个静态链接的 C 程序：s1auth、s1agent、s1logd、s1shell、s1dhcpd）。
+- 构建与工具：`tools/` 下的内核与 initramfs 构建脚本、uImage 打包、写卡、校验和测试工具。
+- 云端参考实现：`src/server/` 下的 `s1relay.py`（9443 首包分流、连接池、日志通道、端口转发）、`s1socks.py`（127.0.0.1:1080 白名单 SOCKS5）、`s1logq`（日志查询工具）和 `s1relay.logrotate`（relay 日志轮转模板）。
 
-### 硬件能力与场景定制的边界
+固件产物是一个单文件 uImage。账号、门户地址、网关 MAC、`MAGIC`/`TOKEN` 这类配置在构建时放入 initramfs 的 `/etc/`，不进入仓库；模板为 `src/rootfs/etc/*.example`。
 
-| 部分 | 性质 | 说明 / 换场景要改什么 |
-|---|---|---|
-| SD 卡引导、uImage 打包、全内存根文件系统 | 硬件通用 | 同款 S1 可直接用，是整套东西的底座 |
-| 内核 + 静态 uClibc 用户态（`src/agent`：s1auth / s1agent / s1logd / s1shell / s1dhcpd） | 通用底座 | 2.6.34 内核只能跑静态 uClibc；可以自行裁剪或加程序 |
-| 有线 DHCP、开放热点 `S1-Linux`（`192.168.4.1`）、HDMI 控制台、断电安全 | 通用 | 开箱即用 |
-| 校园网自动认证（`s1auth`、`auth-wd`、`portal_*`） | **场景绑定：SRun 门户** | 门户地址、`ac_id`、无感知规则按本校门户配；其它认证系统要重写 `s1auth` |
-| 借用已认证设备的 MAC（`/etc/uplink-mac`） | 场景绑定 | 是否允许取决于学校网络规定，合规自行判断 |
-| 反向隧道 `s1agent` ↔ `s1relay.py`（9443 首包分流） | 半通用 | 协议和转发框架通用；转发目标和白名单是占位，要换成自己的 |
-| SOCKS 白名单、SCOW 与内网业务反代（19082、1080） | 场景绑定 | 为作者的校园业务写的，域名/网段都是占位 |
-| 日志通道 `s1logd` / `s1relay` / `s1logq` | 较通用 | 按 bootid 落盘、轮转和查询工具可直接复用 |
-| 本机代理套装（FlClash 规则、11080/11081 等等） | 作者本机环境 | 不在本仓库，也不随固件交付 |
+## 硬件条件
 
-### 校园网认证的适用平台
+| 项 | 值 |
+|---|---|
+| 机型 | 数码视讯（SUMAVISION）S1 有线电视机顶盒 |
+| 主板号 | `MB-AML8726M3 v1.06` |
+| SoC | Amlogic AML8726-M3，单核 Cortex-A9 |
+| 内存 | DDR3 1 GiB，内核可见 536 MiB |
+| NAND | Micron `MT29F32G`，4 GiB（boot 分区 mtd2 已损坏，不再写入） |
+| SPI NOR | `M25L8006E`，存 U-Boot 与环境变量 |
+| 内核 | `Linux 2.6.34.14`，`Machine: AMLOGIC MESON3 8726 M SKT SH` |
+| 网口 | 1× 10/100M（eth0） |
+| 无线 | 板载 8188EU（USB 总线，2011 年的厂商驱动 rtl8188eu） |
+| 视频 | HDMI 1080p/720p，OSD 可用 |
+| 按键 / RTC | 都没有 |
+| 调试口 | 4pin：`GND / RX / TX / 3.3V`，115200 8N1 |
 
-- 只适配**深澜（SRun）门户**的 PC 网页认证接口：`/cgi-bin/get_challenge` → `/cgi-bin/srun_portal` → `/cgi-bin/rad_user_info`，外加 `/srun_portal_pc` 无感知敲门。
-- 实测通过的是本校门户 `SRunCGIAuthIntfSvr V1.18 B20220725`（HMAC-MD5、XXTEA + 乱序 base64、`chksum` 等算法细节见 `docs/campus-auth.md`）。其它学校的 SRun 门户版本和参数可能不同，需要自己抓包核对；**锐捷 ePortal、Dr.COM 等其它门户不适用**，要另写认证客户端。
-- 配置项：`CAMPUS_USER`、`CAMPUS_PASS`、`CAMPUS_PORTAL`（门户地址）、`CAMPUS_AC`，放在不入库的 `/etc/campus.conf` 或 SD 卡 `/mnt/campus.conf`；模板见 `src/rootfs/etc/campus.conf.example`。
+启动链：
 
-### fork 之前先确认
+```
+上电 → SPI NOR 里的 U-Boot
+     → upgrade_step=1 使 U-Boot 走 "Recovery Start..."
+     → 从 SD 卡的第一个 FAT 分区读 uImage_recovery
+     → 以 load/entry = 0x80008000 引导
+     → 内核解压 → initramfs 作为根文件系统跑 /init
+```
 
-1. 手上有同款 S1：AML8726-M3、`MB-AML8726M3 v1.06` 主板，SPI NOR 里的原厂 U-Boot 能从 SD 卡 recovery 启动。
-2. 所在网络是 SRun 门户，能拿到门户地址和 `ac_id`；不是的话得先解决认证这一层。
-3. 有自己的公网 VPS，能开 9443/TCP（或自己改端口），并接受盒子主动回连 VPS 的 relay 架构。
-4. 目标是“把校内网反带到校外”；想在盒子上跑别的服务，底盘能用，但镜像要自己裁剪。
-5. 与场景相关的地址和标识在仓库里都是占位（`10.0.0.x`、`203.0.113.x`、`example.edu.cn`、`2025000000001`、`YourWiFiSSID` 等），使用前替换成自己的。
+这组硬件决定了固件里几条固定的边界：
 
----
+- 启动只靠 SD 卡 recovery；正常运行时不再写 SPI NOR 和 NAND。SD 卡以只读方式挂到 `/mnt`，只在刷机时由电脑写入。
+- 没有 RTC，开机后系统时间是 1970-01-01，固件内所有时间与超时判断都基于 `/proc/uptime`。
+- 没有实体按键，开关机只能靠外部断电。
+- 板载 8188EU 可以工作在 AP 模式，但驱动不上报 STA 关联状态，无法作为客户端连接上游 Wi-Fi 热点，上网只走有线口。
+- 内核为 2.6.34.14，只能运行静态链接的 uClibc 程序；glibc 静态二进制启动时报 `FATAL: kernel too old`。
+- 可用内存 536 MiB，适合轻量常驻服务。
+
+SD 卡热插拔不识别，换卡后需要冷启动。
+
+## 软件条件
+
+- 内核：Linux 2.6.34.14，由 Amlogic GPL 释放的源码树自行编译，工具链与步骤见 `docs/build.md`。
+- 用户态：静态链接的 uClibc（busybox 提供基础命令），不使用 glibc，也不使用 libc 的时间与睡眠函数（这块板子的静态 uClibc 实现有缺陷，见 `docs/pitfalls.md`）。
+- 根文件系统：initramfs 全部在内存，`/tmp` 是 tmpfs；`/init` 约 800 行 sh，负责挂载、模块加载、DHCP、认证守护、热点、隧道客户端和日志守护。
+- 盒子端程序（`src/agent/`）：`s1auth.c`（SRun 门户认证，纯 socket + 自实现哈希）、`s1agent.c`（反向通道客户端，16 条待命连接）、`s1logd.c`（日志上行）、`s1shell.c`（裸 TCP shell）、`s1dhcpd.c`（热点 DHCP 服务端）。
+- 盒子端配置（不入库）：`/etc/campus.conf`（`CAMPUS_USER`、`CAMPUS_PASS`、`CAMPUS_PORTAL`、`CAMPUS_AC`）、`/etc/s1agent.conf`（`MAGIC`/`TOKEN`）、`/etc/uplink-mac`、`/etc/wifi-mac`；也可以把 `campus.conf` 放在 SD 卡根目录 `/mnt/campus.conf`，优先级更高。
+- 云端：一台有公网地址的 Linux 服务器，装有 python3（`s1relay.py` 只用标准库），开放 9443/TCP，凭据通过环境变量 `S1_MAGIC`、`S1_TOKEN` 提供。参考文件在 `src/server/`。
+- 构建机：Linux 或 WSL，含 ARM 交叉编译工具链与内核源码树（`tools/build.sh "$KSRC"`）。
+
+## 适用场景
+
+这个项目面向的场景是：一台没有公网地址、位于校园网内部的 S1 盒子，通过有线口接入校园网，自动完成 SRun 门户认证，并在认证掉线后自己恢复；盒子主动向一台公网 VPS 建立反向连接，使校外的使用者可以访问盒子本身（管理 shell、SSH）与校内资源（经 VPS 转发到校内的业务站点或内网地址）。盒子同时可以开一个本地开放热点，提供应急维护入口。
+
+在这个主场景之外，仓库里的各部分与场景的绑定程度不同：
+
+| 部分 | 与场景的关系 |
+|---|---|
+| SD 卡引导、uImage 打包、全内存根文件系统 | 同款 S1 硬件通用，是整套东西的底座 |
+| 内核 + 静态 uClibc 用户态（`src/agent` 五个程序） | 通用底座，可按需要裁剪或增加静态程序 |
+| 有线 DHCP、开放热点 `S1-Linux`（`192.168.4.1`）、HDMI 控制台、断电安全开关机 | 通用 |
+| 校园网自动认证（`s1auth`、`auth-wd`、`portal_*`） | 只适配 SRun 门户，门户地址、`ac_id`、无感知规则与门户版本相关 |
+| 借用已认证设备的 MAC（`/etc/uplink-mac`） | 与具体学校的网络管理方式相关 |
+| 反向隧道 `s1agent` ↔ `s1relay.py`（9443 首包分流） | 协议与转发框架通用；转发目标与白名单是占位，需要替换 |
+| SOCKS 白名单、SCOW 与内网业务反代（19082、1080） | 为作者的校园业务写的，域名和网段均为占位 |
+| 日志通道 `s1logd` / `s1relay` / `s1logq` | 通用，按 bootid 落盘、轮转和查询工具可直接复用 |
+| 本机代理套装（FlClash 规则、11080/11081 等） | 作者本机的环境配置，不在本仓库，也不随固件交付 |
+
+### 校园网认证的适用范围
+
+认证客户端适配的是**深澜（SRun）门户**的 PC 网页认证接口：`/cgi-bin/get_challenge` 取质询、`/cgi-bin/srun_portal` 登录、`/cgi-bin/rad_user_info` 查会话，以及 `/srun_portal_pc` 的无感知（MAC）敲门。算法细节见 `docs/campus-auth.md`，包括 HMAC-MD5、XXTEA 加乱序字母表 base64、`chksum` 的拼接方式，以及 `ecode==0` 仍需检查 `error` 字段等经验。
+
+实际验证过的只有作者所在学校的门户版本 `SRunCGIAuthIntfSvr V1.18 B20220725`。其他学校的 SRun 门户在版本、参数、无感知规则上可能不同，需要自行抓包核对；锐捷 ePortal、Dr.COM 等其它类型的门户不适用，需要另写认证客户端。
+
+认证所需的四个配置项（`CAMPUS_USER`、`CAMPUS_PASS`、`CAMPUS_PORTAL`、`CAMPUS_AC`）写在 `/etc/campus.conf` 或 `/mnt/campus.conf`，模板见 `src/rootfs/etc/campus.conf.example`。门户地址不配置时回退为占位值 `10.0.0.1`。
+
+### 其他用途的可行性
+
+固件的底座（SD 引导、全内存 rootfs、热点、日志通道、反向隧道框架）不依赖校园网认证，可以用来承载别的小型常驻程序，前提是程序能以静态 uClibc 方式编译并在 536 MiB 内存、2.6.34 内核下运行。镜像的裁剪和打包由 `tools/build.sh` 与 `src/rootfs/init` 决定，当前版本是针对上述校园网场景定制的构建配置，换用途需要修改构建与 init。
+
+仓库中与场景相关的地址和标识全部是占位值（`10.0.0.x`、`203.0.113.x`、`example.edu.cn`、`2025000000001`、`YourWiFiSSID` 等），使用者需要替换成自己的。
+
+## 解决的问题
+
+- **让旧机顶盒在没有磁盘写入风险的前提下长期运行**：根文件系统在内存，系统盘只读挂载，断电不损坏文件系统；NAND 损坏后完全绕开 NAND，从 SD 卡引导。
+- **校园网 SRun 门户自动认证与自愈**：开机自动取质询、登录、查会话；掉线后按退避策略重登，门户本身不可达时跳过重登以避免无效请求；无感知优先、账密兜底。
+- **校内无公网 IP 的访问问题**：盒子主动外连 VPS，云端只开 9443 一个端口并按首字节分流，得到运维 shell（19080）、SSH（19081）、业务反代（19082）和白名单 SOCKS（1080）入口。
+- **断电后故障现场丢失的问题**：s1logd 把盒子 `/tmp/s1.log` 的正文、心跳与每 5 分钟统计经同一条 9443 连接回传到 VPS，按 bootid 落盘并轮转；另有 ESP32 串口黑匣子用于抓开机日志和内核崩溃。
+- **这块板子与老内核的一系列具体缺陷**：控制台死锁（printk 进 fbcon 取锁）、静态 uClibc 时间函数失效、`net_ok` 误判通网、日志文件换 inode 后回传冻结、`nc -w` 不生效导致守护卡死等，处理和验证过程记录在 `docs/pitfalls.md` 与文末附录。
 
 ## 当前状态
 
-最后核对：2026-12-20。盒子在校园网正式位置 7×24 运行，SD 卡跑 `uImage-v45.img`
-（6,047,792 B，md5 `8fb52b3127d8d106d0529c4e290b406b`，bootid `c5093c11`）；
-`uImage-v46.img`（6,048,556 B，md5 `e75ea407809df28a2d6d5ba4b0365329`）已构建，
-其中 `s1logd` 已在线热换到盒子上，整镜像待下次拔卡刷写时再落地。
+截至 2026-12-20，盒子在校园网正式位置 7×24 运行。SD 卡上是 `uImage-v45.img`（6,047,792 B，md5 `8fb52b3127d8d106d0529c4e290b406b`，bootid `c5093c11`）；`uImage-v46.img`（6,048,556 B，md5 `e75ea407809df28a2d6d5ba4b0365329`）已构建，其中 `s1logd` 已在线热换到盒子上，整镜像还没有写入 SD 卡。
 
 | 指标 | 实测 | 说明 |
 |---|---|---|
 | 上电到联网 | 24 秒 | 正式位置实测：DHCP → `UPLINK OK` → 16/16 入池 |
 | 认证 | 全自动 | 无感知优先，miss 走账密，凭据在 `/etc/campus.conf`（不入库） |
-| 掉线自愈 | 自动重登 | `net_ok` 改为 HTTP 内容校验（v45），掉线自动重登、退避 |
-| 日志 | 持续回传 | `s1logd` 已修 `/tmp/s1.log` 换 inode 后冻结（v46，在线热换） |
+| 掉线自愈 | 自动重登 | `net_ok` 为 HTTP 内容校验（v45），掉线后自动重登并退避 |
+| 日志 | 持续回传 | `s1logd` 已修 `/tmp/s1.log` 换 inode 后冻结的问题（v46，在线热换） |
 | 时间基座 | `/proc/uptime` + ARM `svc` | 静态 uClibc 时间函数全失效，见 `docs/pitfalls.md` |
 
-**这台盒子现在插电就能自己认证上网，掉线自己抢回来，日志持续回传云端。**
-认证算法在真机上验证通过，六版镜像把"认证成功 8 秒后整机静默"的内核
-控制台死锁也一起解决了。
+认证算法在真机上验证通过；从 v41 到 v46 的迭代同时解决了认证成功后约 8 秒整机静默的内核控制台死锁、探测超时、`net_ok` 假阳性和日志回传冻结等问题。
 
-## 它现在能做什么
+## 功能一览
 
 | 能力 | 状态 |
 |---|---|
 | 从 SD 卡引导（不碰 NAND） | ✅ |
 | 根文件系统全在 RAM，断电即复位 | ✅ |
-| 有线 DHCP 上网（可借用已认证设备的 MAC，常驻续租不再 2h 掉线） | ✅ |
-| **校园网 SRun 门户自动认证（账密 + 无感知）** | ✅ |
-| **认证守护：掉线自动重登、退避、门户门禁** | ✅ |
+| 有线 DHCP 上网（可借用已认证设备的 MAC，常驻续租） | ✅ |
+| 校园网 SRun 门户自动认证（账密 + 无感知） | ✅ |
+| 认证守护：掉线自动重登、退避、门户门禁 | ✅ |
 | 开放热点 `S1-Linux`，`192.168.4.1`，DHCP 池 `.100–.200` | ✅ |
-| 反向通道：盒子主动连云 9443（443 让给网页 https），云端拿到 `19080/19081/19082` 三个入口 | ✅ |
+| 反向通道：盒子主动连 VPS 9443，云端提供 `19080/19081/19082` 三个入口 | ✅ |
 | 日志上云：正文 + 心跳 + 每 5 分钟计数 | ✅ |
 | HDMI 控制台（`console=tty0`，不静屏） | ✅ |
 | 断电安全（`s1-poweroff` 先 sync 再 `poweroff -f`） | ✅ |
 | WiFi 客户端模式（连上游热点） | ❌ 驱动不支持 |
 | 板上按键 / RTC | ❌ 硬件没有 |
-| 任何形式的本地加密或鉴权 | ❌ 有意不做，全部在云端 |
+| 本地加密或鉴权 | ❌ 有意不做，全部放在云端 |
 
-## 系统结构
+## 系统结构与设计约束
 
 ```
 上电 → SPI NOR U-Boot → SD 卡 FAT 分区里的 uImage_recovery → 0x80008000
@@ -105,16 +163,15 @@
         └─ s1logd   → 向云端 9443 建 1 条日志连接
 ```
 
-设计上有三条硬约束，代码里随处可见：
+设计上有三条贯穿代码的约束：
 
-1. **不写盘**。根文件系统是 initramfs，`/tmp` 在内存里，SD 只读挂载。
-   好处是永远不会写坏文件系统，代价是故障现场会随断电消失 —— 所以有了日志通道。
-2. **不在盒子上做安全**。没有加密、没有账号、热点开放。所有认证、访问控制、
-   审计都在云端那台机器上做。
-3. **不用 libc 的时间函数**。这块板子的静态 uClibc 时间/睡眠实现是坏的，
-   全部改用 `/proc/uptime` + ARM 内联 `svc 0`。
+1. 不写盘。根文件系统是 initramfs，`/tmp` 在内存里，SD 只读挂载。这样不会写坏文件系统，代价是故障现场随断电消失，因此有了日志通道。
+2. 不在盒子上做安全。盒子没有加密、没有账号，热点开放；认证、访问控制与审计都放在云端的 VPS 上。
+3. 不使用 libc 的时间函数。这块板子的静态 uClibc 时间与睡眠实现失效，时间逻辑全部改用 `/proc/uptime` 加 ARM 内联 `svc 0`。
 
-## 快速开始
+## 构建与部署
+
+构建在 Linux 或 WSL 下进行，步骤与依赖见 `docs/build.md`；下面的命令概括了流程：
 
 ```bash
 # 1. 准备（一次）
@@ -126,7 +183,7 @@ git clone <this-repo> s1 && cd s1
 python3 tools/mk-uimage.py "$KSRC/arch/arm/boot/zImage" uImage.img 0x80008000
 
 # 3. 写卡（FAT32，文件名必须是 uImage_recovery）
-#    Windows: 见 tools/flash.ps1，务必 WriteThrough + Flush(true) 后再弹出
+#    Windows 下使用 tools/flash.ps1（WriteThrough + Flush(true) 后弹出）
 
 # 4. 配置
 cp src/rootfs/etc/s1agent.conf.example  <rootfs>/etc/s1agent.conf   # 填自己的 MAGIC/TOKEN
@@ -137,9 +194,7 @@ cp src/rootfs/etc/campus.conf.example   <rootfs>/etc/campus.conf    # 填校园�
 # 5. 断电状态下插卡、上电。约 40–60 秒后开始回池
 ```
 
-云端侧需要一个能接受 `HELLO/T/L` 协议的对端。`src/server/s1relay.py` 是本项目
-自用的参考实现（纯 Python，无第三方依赖），凭据全部走环境变量，不含任何硬编码密钥。
-同目录 `s1socks.py` 是 127.0.0.1:1080 的 SOCKS5 落地（域名/网段白名单为占位示例，按需改成自己的校园域名与网段）。
+云端侧需要一个能接受 `HELLO/T/L` 协议的对端。`src/server/s1relay.py` 是本项目自用的参考实现（纯 Python，无第三方依赖），凭据全部走环境变量，不含硬编码密钥。同目录 `s1socks.py` 是 127.0.0.1:1080 的 SOCKS5 落地，域名与网段白名单为占位示例；`s1logq` 用于在服务器上查看盒子回传的日志；`s1relay.logrotate` 是 `/var/log/s1relay.log` 的轮转配置模板。
 
 ## 仓库结构
 
@@ -184,51 +239,46 @@ cp src/rootfs/etc/campus.conf.example   <rootfs>/etc/campus.conf    # 填校园�
     └── trial-and-error.md  试错台账：两晚里所有走不通的路
 ```
 
-工作目录一律不入库，`.gitignore` 里逐条列了。本地按用途分层：
+工作目录不入库，`.gitignore` 中逐条列出。本地按用途分层：
 
 ```
 build/          今日在编的构建工作区（build/2026-12-06 是 v41 那一版，含 rootfs-v5 与镜像）
 backups/        镜像/只读分区/原卡文件的备份，回滚用
-vendor/         厂商件：晶晨线刷工具、原厂公版固件、第三方 ipk（只读，不要改）
-legacy/         旧构建、早前实验目录、一次性排障脚本（probe 用的路由脚本等）
+vendor/         厂商件：晶晨线刷工具、原厂公版固件、第三方 ipk（只读）
+legacy/         旧构建、早前实验目录、一次性排障脚本
 sources/        内核源码树（Amlogic GPL 释放，数百 MB）
 _private/       凭据、私有复盘记录、串口日志（永不外发）
 ```
 
-## 安全说明（重要）
+## 安全模型与凭据
 
-这份固件**故意不含任何加密和本地鉴权**，这是设计而非疏漏：
+这份固件不包含任何加密和本地鉴权，这是设计选择：
 
-- 热点开放，任何能收到信号的人都能连上，也能访问 `192.168.4.1`
-- 盒子上没有密码、没有密钥交换、没有 TLS
-- 所有对外暴露都靠云端那台机器：只监听 9443，按首字节分流，凭 `MAGIC` + `TOKEN`
-  识别盒子；运维入口只绑 `127.0.0.1`
+- 热点开放，能收到信号的人都能连上，也能访问 `192.168.4.1`。
+- 盒子上没有密码、没有密钥交换、没有 TLS。
+- 对外暴露全部通过云端 VPS：VPS 只监听 9443，按首字节分流，凭 `MAGIC` + `TOKEN` 识别盒子；运维入口只绑 `127.0.0.1`。
 
-**因此，在把这份镜像拿去用之前，请自己生成一对 `MAGIC`/`TOKEN`**。
-不要复用任何公开示例里的值 —— 那等于把盒子的反向通道交给别人。
+因此 `MAGIC`/`TOKEN` 相当于反向通道的口令，需要由使用者自行生成，公开示例里的值只有占位作用。
 
-仓库里**不包含**任何真实凭据、私钥、主机密钥、真实 MAC 与云端地址，
-相关位置全部是 `.example` 占位；正文中出现的 `10.0.0.x`、`203.0.113.x` 等地址
-也都是示例占位（真实门户地址写在不入库的 `campus.conf` 的 `CAMPUS_PORTAL` 里）。
+仓库不包含任何真实凭据、私钥、主机密钥、真实 MAC 与云端地址，相关位置全部是 `.example` 占位；正文中出现的 `10.0.0.x`、`203.0.113.x` 等地址同样是示例占位，真实门户地址写在不入库的 `campus.conf` 的 `CAMPUS_PORTAL` 中。
 
-另外，`uplink-mac` 机制是"借用一台已通过 Portal 认证的设备的 MAC 来复用它的
-会话"。这在技术上成立，但**是否合规取决于你所处网络的管理规定**，请自行判断。
-本项目不对这种用法背书。
+`uplink-mac` 机制借用一台已通过 Portal 认证的设备的 MAC 来复用其会话。这在技术上成立，是否合规取决于所在网络的管理规定，由使用者自行判断，本项目不对此背书。
 
 ## 已知限制
 
-- 只有单核 Cortex-A9、536 MiB 可用内存，不要指望跑重负载
-- 内核 2.6.34，任何现代用户态（glibc）都跑不了，只能静态 uClibc
-- 8188eu 是 2011 年的厂商驱动，进坏状态后只能断电
-- 没有 RTC，系统时间永远是 1970；依赖时间的逻辑必须用 `/proc/uptime`
-- 无状态意味着每次开机 `bootid` 都变，云端日志按 bootid 分文件
+- 单核 Cortex-A9、536 MiB 可用内存，适合轻负载。
+- 内核 2.6.34，只能运行静态 uClibc 用户态，glibc 程序无法运行。
+- 8188eu 为 2011 年的厂商驱动，进入坏状态后只能断电恢复。
+- 没有 RTC，系统时间从 1970 开始；依赖时间的逻辑使用 `/proc/uptime`。
+- 无状态：每次开机 `bootid` 都变化，云端日志按 bootid 分文件。
+- 无线网卡不能作为客户端连接上游热点。
+- 没有本地鉴权（见上一节）。
 
 ## 许可
 
 MIT，见 `LICENSE`。
 
-内核源码来自 Amlogic 的 GPL 释放，其许可证以原发布为准；`src/` 下本项目的
-用户态代码与脚本为 MIT。
+内核源码来自 Amlogic 的 GPL 释放，其许可证以原发布为准；`src/` 下本项目的用户态代码与脚本为 MIT。
 
 ---
 
@@ -303,7 +353,7 @@ busybox init 起子进程 + 看护重启，抓到的是包装 shell。
 - 云端加固：正文 16 KB/s 限速 + 128 KB 突发、心跳防抖（同帧 10s / 字段变化 3s）、
   每 300 秒一行 `stats frames= hb= hb_skipped= dropped= seq=`
 - 更正了两份早期工作记录（`11`、`12`）里"责任在服务端"的错误结论，
-  把根因、证据与三条教训写了进去
+  把根因、证据与三点结论写了进去
 - 排除一个误报：`udhcpd gone` 只出现在旧 bootid 的日志里，当前 boot 的行为 0，
   内存中只有 1 个 `-f` 实例
 
@@ -319,8 +369,7 @@ busybox init 起子进程 + 看护重启，抓到的是包装 shell。
 门户自带的乱序字母表。还有一条：**`ecode==0` 不等于成功**，账号错时 ecode
 也是 0，必须同时看 `error`。
 
-**真正的难题不在认证，在它成功之后。** 认证通过约 8 秒，串口全静默、热点消失、
-ping 断。串口抓到的是：
+认证通过后出现的问题是整机静默：约 8 秒后串口全静默、热点消失、ping 断。串口抓到的是：
 
 ```
 addrconf_rs_timer (软中断) → printk → vt_console_print → fbcon 光标
@@ -337,16 +386,15 @@ addrconf_rs_timer (软中断) → printk → vt_console_print → fbcon 光标
 | v41-5 | 给三处 `ifconfig` 套 loglevel 窗口 | BUG 消失，只剩 init 前的两条 `swapper` 警告 |
 | **v41-6** | 加 `portal_ok()` 门户门禁 + 恢复留痕 | 断网 1 分钟：零无效重登，插回 45 s 自动恢复 |
 
-**这一版最值钱的发现**是 v41-4 暴露出来的：`ifconfig eth0 up` 时内核网卡驱动在
+v41-4 暴露出的原因是：`ifconfig eth0 up` 时内核网卡驱动在
 原子上下文里打了一条 `KERN_WARNING`（`ether leave all muticast module`），
 调用链是 `devinet_ioctl → __dev_open → set_multicast_list → printk`。
-也就是说 `loglevel=4` 一直在替我们挡枪 —— "改 4 就干净、改 6 就冒 BUG"
-不是玄学，是那条日志被屏蔽了而已。修法不是把日志调低，是**把 `ifconfig`
-包进一个 loglevel 窗口**：进窗口降到 4，出窗口立刻回 6。
+`loglevel=4` 把这条警告屏蔽了，所以"改 4 就干净、改 6 就冒 BUG"。解决办法是把 `ifconfig`
+包进一个 loglevel 窗口：进窗口降到 4，出窗口立刻回 6。
 
 **认证守护的两次断网实测**也纠正了一个认知：短暂掉线 **SRun 会话不会注销**
-（拔线 1 分钟，`add_time` 一分未变）。所以"没网"不等于"认证掉了"，
-盲目重登只会白撞 BAS、还可能触发限流。v41-6 的门禁就是为此加的：
+（拔线 1 分钟，`add_time` 一分未变）。"没网"不等于"认证掉了"，
+重登只会白撞 BAS、还可能触发限流。v41-6 的门禁就是为此加的：
 门户本身不可达时直接跳过，只留一行
 `auth-wd: portal unreachable -> skip re-auth`。
 
@@ -361,17 +409,16 @@ addrconf_rs_timer (软中断) → printk → vt_console_print → fbcon 光标
 | v41-5 | 6,046,240 | `73e790a9b4dd92373fc7bc1f454bf283` | + 三处 loglevel 窗口 |
 | **v41-6** | **6,046,520** | **`7F786E41B11651D99DDE741031F66D2D`** | + 门户门禁、恢复日志 |
 
-## 四条教训
+## 调试过程中的四点结论
 
 1. **单侧计数不能作为归因依据**。`wchar`、日志行数、`bytes_received` 都可能
    因为看护结构、轮转、重复解析而失真。`SIGSTOP` 做归零实验才是硬证据。
-2. **每层修完都要带自证**。`selftest`、`loops`、`stats` 这三样如果一开始就有，
+2. **每层修复都配有自证指标**。`selftest`、`loops`、`stats` 这三样如果一开始就有，
    这个 bug 大概只需要两个镜像而不是六个。
-3. **平台级异常要先证伪"平台是好的"**。花在 dropbear、select、socketpair 上的
+3. **平台级异常先证伪平台本身**。花在 dropbear、select、socketpair 上的
    时间，本质都是先假设 libc 正常。一个 20 行的 `sleep` 对照实验能省一整天。
-4. **把日志调低会把 bug 一起调没**。`loglevel=4` 让 `ifconfig` 的原子上下文
-   BUG"消失"了六个小时，实际是那条警告被屏蔽。看不见不等于不存在，
-   调低日志前先问一句：它挡住了什么。
+4. **调低日志级别会把 bug 一起藏掉**。`loglevel=4` 让 `ifconfig` 的原子上下文
+   BUG"消失"了六个小时，实际是那条警告被屏蔽；恢复日志级别后问题立刻重现。
 
 ## 2026-12-18 · 认证被踢 + 探测卡死（v44）
 

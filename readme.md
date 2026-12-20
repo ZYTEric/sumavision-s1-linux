@@ -130,7 +130,8 @@ cp src/rootfs/etc/campus.conf.example   <rootfs>/etc/campus.conf    # 填校园�
 │   └── server/
 │       ├── s1relay.py     服务端参考实现（汇总分流 / 日志通道 / 转发）
 │       ├── s1socks.py     127.0.0.1:1080 SOCKS5 落地（域名/网段白名单）
-│       └── s1logq         服务端盒子日志查询小工具（list/tail/grep/hb/dead）
+│       ├── s1logq         服务端盒子日志查询小工具（list/tail/grep/hb/dead）
+│       └── s1relay.logrotate  /etc/logrotate.d/s1relay 的配置模板
 ├── tools/
 │   ├── build.sh           内核 + initramfs 构建
 │   ├── mk-uimage.py       uImage 打包（含 hcrc/dcrc）

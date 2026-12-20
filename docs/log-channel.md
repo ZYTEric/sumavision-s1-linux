@@ -53,9 +53,11 @@ s1log <bootid> stats frames= hb= hb_skipped= dropped= seq=
 
 ## 服务端日志的运维
 
-- relay 自身日志 `/var/log/s1relay.log`（约 0.7 MB/天）由 `/etc/logrotate.d/s1relay`
-  轮转：`maxsize 10M`、`rotate 5`、`compress`、`copytruncate`、`missingok`、`notifempty`。
-  `copytruncate` 不需要重启 relay，也不改文件属主。
+- relay 自身日志 `/var/log/s1relay.log` 由 `/etc/logrotate.d/s1relay` 轮转
+  （配置模板见 `src/server/s1relay.logrotate`：`su root syslog`、`daily`、`maxsize 10M`、
+  `rotate 5`、`compress`、`copytruncate`、`missingok`、`notifempty`）。
+  `copytruncate` 不需要重启 relay，也不改文件属主；`su root syslog` 不能省
+  （`/var/log` 属组是 `syslog` 775，否则会被 logrotate 跳过）。
 - 盒子日志用 `src/server/s1logq` 查：`list / tail <bootid|mac> [n] / grep <kw> / hb / dead`。
 
 ## 盒子侧的自证

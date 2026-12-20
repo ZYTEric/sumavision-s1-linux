@@ -1,0 +1,14 @@
+# VPS 部署位置：/etc/logrotate.d/s1relay（root:root 0644）
+# 注意：/var/log 的属组是 syslog（775），不写 su 会被 logrotate 以
+# "parent directory has insecure permissions" 跳过；copytruncate 不改 inode/属主，relay 无需重启。
+/var/log/s1relay.log {
+    su root syslog
+    daily
+    maxsize 10M
+    rotate 5
+    compress
+    delaycompress
+    missingok
+    notifempty
+    copytruncate
+}

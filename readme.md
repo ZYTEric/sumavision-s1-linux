@@ -100,6 +100,7 @@ cp src/rootfs/etc/campus.conf.example   <rootfs>/etc/campus.conf    # 填校园�
 
 云端侧需要一个能接受 `HELLO/T/L` 协议的对端。`src/server/s1relay.py` 是本项目
 自用的参考实现（纯 Python，无第三方依赖），凭据全部走环境变量，不含任何硬编码密钥。
+同目录 `s1socks.py` 是 127.0.0.1:1080 的 SOCKS5 落地（域名/网段白名单为占位示例，按需改成自己的校园域名与网段）。
 
 ## 仓库结构
 
@@ -126,7 +127,8 @@ cp src/rootfs/etc/campus.conf.example   <rootfs>/etc/campus.conf    # 填校园�
 │   │   ├── s1logd.c       日志上行（正文 + 心跳 + 自观测）
 │   │   └── s1shell.c      绑地址的裸 TCP shell（busybox nc 没有 -s）
 │   └── server/
-│       └── s1relay.py     服务端参考实现
+│       ├── s1relay.py     服务端参考实现（汇总分流 / 日志通道 / 转发）
+│       └── s1socks.py     127.0.0.1:1080 SOCKS5 落地（域名/网段白名单）
 ├── tools/
 │   ├── build.sh           内核 + initramfs 构建
 │   ├── mk-uimage.py       uImage 打包（含 hcrc/dcrc）

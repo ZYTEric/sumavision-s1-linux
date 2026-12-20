@@ -51,6 +51,13 @@ s1log <bootid> stats frames= hb= hb_skipped= dropped= seq=
 - `dropped` 非 0 → 盒子在灌正文（或令牌桶算错）
 - `frames` 正常应与正文行数接近
 
+## 服务端日志的运维
+
+- relay 自身日志 `/var/log/s1relay.log`（约 0.7 MB/天）由 `/etc/logrotate.d/s1relay`
+  轮转：`maxsize 10M`、`rotate 5`、`compress`、`copytruncate`、`missingok`、`notifempty`。
+  `copytruncate` 不需要重启 relay，也不改文件属主。
+- 盒子日志用 `src/server/s1logq` 查：`list / tail <bootid|mac> [n] / grep <kw> / hb / dead`。
+
 ## 盒子侧的自证
 
 `s1logd` 每 60 秒往日志里写一行自观测，会随正常日志一起回传：

@@ -14,19 +14,20 @@
 
 ## 当前状态
 
-最后验证：2026-12-08，镜像 `uImage-v41.img` 第 6 版（6,046,520 B，md5
-`7F786E41B11651D99DDE741031F66D2D`），真机多轮上电 + 断网重测通过。
+最后核对：2026-12-20。盒子在校园网正式位置 7×24 运行，SD 卡跑 `uImage-v45.img`
+（6,047,792 B，md5 `8fb52b3127d8d106d0529c4e290b406b`，bootid `c5093c11`）；
+`uImage-v46.img`（6,048,556 B，md5 `e75ea407809df28a2d6d5ba4b0365329`）已构建，
+其中 `s1logd` 已在线热换到盒子上，整镜像待下次拔卡刷写时再落地。
 
 | 指标 | 实测 | 说明 |
 |---|---|---|
-| 上电到联网 | 43 秒 | `init` 27.7 s → `eth0 mac` 37.0 s → DHCP 42.2 s → `UPLINK OK` 43.2 s |
-| 认证 | 全自动 | 无感知优先，miss 走账密，账号密码在板上 |
-| 掉线自愈 | 60 秒拔线 → 自动恢复 | 插回 45 s 内 ping 恢复，会话不重建 |
-| 无效重登 | 0 次 | 门户不可达时门禁拦下，只留一行告警 |
-| 日志 | 零 backtrace | 六版迭代后 `ifconfig` 的原子上下文 BUG 消失 |
+| 上电到联网 | 24 秒 | 正式位置实测：DHCP → `UPLINK OK` → 16/16 入池 |
+| 认证 | 全自动 | 无感知优先，miss 走账密，凭据在 `/etc/campus.conf`（不入库） |
+| 掉线自愈 | 自动重登 | `net_ok` 改为 HTTP 内容校验（v45），掉线自动重登、退避 |
+| 日志 | 持续回传 | `s1logd` 已修 `/tmp/s1.log` 换 inode 后冻结（v46，在线热换） |
 | 时间基座 | `/proc/uptime` + ARM `svc` | 静态 uClibc 时间函数全失效，见 `docs/pitfalls.md` |
 
-一句话：**这台盒子现在插电就能自己认证上网，掉线自己抢回来**。
+一句话：**这台盒子现在插电就能自己认证上网，掉线自己抢回来，日志持续回传云端**。
 认证算法在真机上验证通过，六版镜像把"认证成功 8 秒后整机静默"的内核
 控制台死锁也一起解决了。
 
@@ -128,7 +129,8 @@ cp src/rootfs/etc/campus.conf.example   <rootfs>/etc/campus.conf    # 填校园�
 │   │   └── s1shell.c      绑地址的裸 TCP shell（busybox nc 没有 -s）
 │   └── server/
 │       ├── s1relay.py     服务端参考实现（汇总分流 / 日志通道 / 转发）
-│       └── s1socks.py     127.0.0.1:1080 SOCKS5 落地（域名/网段白名单）
+│       ├── s1socks.py     127.0.0.1:1080 SOCKS5 落地（域名/网段白名单）
+│       └── s1logq         服务端盒子日志查询小工具（list/tail/grep/hb/dead）
 ├── tools/
 │   ├── build.sh           内核 + initramfs 构建
 │   ├── mk-uimage.py       uImage 打包（含 hcrc/dcrc）
